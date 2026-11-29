@@ -1,0 +1,104 @@
+\documentclass[10pt]{article}
+
+% Layout follows the course template (same sections and tables); the shared cs329z.sty
+% needs packages missing from the local TeX installation, so plain packages are used.
+\usepackage[letterpaper,margin=0.6in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{parskip}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\pagestyle{empty}
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{0pt}{3pt}{\Large\bfseries}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}{5pt}{1pt}{\large\bfseries}}
+\makeatother
+
+\begin{document}
+\small
+
+\section*{Task ID: \underline{policy-migration-audit}\hfill {\normalsize\mdseries Anonymous}}
+
+\subsection*{Description}
+A firewall appliance applies ordered destination NAT, then ordered source NAT, then an ACL with
+address groups, wildcard masks and call/return chains. A vendor tool, \texttt{migrate}, converts such
+a policy into one flat first-match rule list for a target without a translation stage. The agent
+audits this tool as a black box: the migration modules are compiled and have no source, the
+specification (\texttt{CONTRACT.md}) and a correct \texttt{evaluate} command are given, and the
+instruction states that \texttt{migrate} has four independent defects. The deliverable is
+\texttt{findings.json}: at most six counterexamples (a valid legacy policy and one packet on which the
+legacy and the migrated policy decide differently) that together expose all four defects.
+\textbf{Capability:} specification-based testing. The agent has to derive from the specification
+which kinds of input can behave differently, build inputs for each kind, and tell distinct causes
+apart from repeated symptoms of one cause. \textbf{Assets:} a digest-pinned Python 3.12 image, the
+compiled tool, the specification, one example policy; agent limit 1{,}200 s.
+
+\subsection*{Construction}
+The tool is a correct implementation with four one-line defects, each tied to a rule the
+specification states: (D1) an ACL port range that excludes 0 must not match ICMP; (D2) port shifts of
+both translation stages add up; (D3) translation keeps host bits, which matters once a narrower
+earlier rule has cut the region; (D4) a group's exclusions hold every time the group is used.
+\textbf{Verification} never runs agent code. For each finding it validates policy and packet against
+the specification, computes the legacy decision with its own evaluator, and runs pristine copies of
+the tool: the shipped one must decide the packet wrongly (so every finding is real), and a defect
+counts as exposed when the copy with only that defect decides it wrongly. A correct copy must agree
+with the evaluator on every finding, which guards the verifier itself. Offline checks in Docker, 16
+cases: the reference findings and a second, differently built set (IPv6, source side, nested groups)
+are accepted; an empty or missing file, each set lacking one defect, six findings of one defect, a
+non-counterexample, two kinds of invalid policy and seven findings are rejected. Harbor oracle:
+reward 1; the image also builds and passes on amd64. \textbf{Development.} Three repair versions of
+this domain came first (1/5, 3 of 7 over interrupted batches, and 0/5 successes); their failures were starter slips or an
+output-size limit while the main algorithm was solved, so the task was rebuilt around the weakness
+those runs showed. With source visible the audit was solved 3/3 by reading the code, hence the
+black box.
+
+\subsection*{Outcomes}
+\begin{center}
+\renewcommand{\arraystretch}{1.1}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}Xccccc}
+  \toprule
+  Metric & Attempt 1 & Attempt 2 & Attempt 3 & Attempt 4 & Attempt 5 \\
+  \midrule
+  Trial & \texttt{bKv23sz} & \texttt{wn4KB4x} & \texttt{d6kpZyV} & \texttt{drcLPCm} & \texttt{2LaTVyr} \\
+  Verifier reward & 0 & 1 & 0 & 0 & 0 \\
+  Wall-clock time (agent) & 17m22s & 13m44s & 11m25s & 20m00s (limit) & 19m30s \\
+  Tokens, input / output & 16.5M / 100k & 14.0M / 68k & 11.7M / 65k & 25.6M / 67k & 15.6M / 70k \\
+  Model calls & 188 & 210 & 155 & 280 & 188 \\
+  Findings submitted & 6 & 4 & 4 & none & 4 \\
+  Defects exposed (of 4) & 3 & 4 & 2 & 0 & 3 \\
+  Defects missed & D3 & -- & D3, D4 & all & D3 \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+1 of 5 succeeded. Every submitted finding was a valid, real counterexample; no attempt lost on
+format or validity. \textbf{Most informative contrast.} D1 and D2 were exposed by all four submitting
+attempts, and D4 by three. D3 separated success from failure: it needs two rules in the same translation
+stage, a narrow one before a wider one. In all three failing submissions every policy has exactly one
+rule per stage, so no amount of running them could reach D3; the successful attempt was the only one
+whose findings use two. The specification states that translation rules are ordered and that the
+first match wins, so rule interaction is a kind of input it calls for. The failures also show weak
+triage: attempt 1 spent its six findings on three causes (D4 three times, D2 twice) and attempt 3
+used three of four on D2. Attempt 4 never wrote the file: it kept exploring until the time limit,
+which is an agent failure, not a setup problem. \textbf{Run note.} All five attempts are one Harbor job
+of the frozen task. The job stopped twice for provider reasons (account credit, then rate limiting)
+and was continued with \texttt{harbor job resume}: finished attempts were kept, and the two attempts
+cut off mid-run were discarded by Harbor and run again in full.
+
+\subsection*{Self-assessment}
+\begin{center}
+\renewcommand{\arraystretch}{1.1}
+\begin{tabularx}{\linewidth}{>{\bfseries\raggedright\arraybackslash}p{0.19\linewidth}p{0.11\linewidth}X}
+  \toprule
+  Axis & Rating (1--5) & Brief justification \\
+  \midrule
+  Reproducibility & 4 & Digest-pinned base image, deterministic verifier, oracle reward 1 on arm64 and amd64; the build installs a pinned compiler from the network. \\
+  Capability & 5 & Black-box conformance testing against a written specification is routine engineering work; it needs many rounds of test, observe and refine. \\
+  Task--verifier fidelity & 5 & The acceptance rule is stated in the instruction and checked exactly; any valid counterexample set is accepted; 16 offline cases. \\
+  Difficulty & 4 & 1/5; failures come from incomplete coverage of the specification and from poor triage, not from hidden requirements. Five runs are a small sample, and one defect (D3) carries most of the difficulty. \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}

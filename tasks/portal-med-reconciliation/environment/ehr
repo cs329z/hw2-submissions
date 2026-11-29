@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""ehr: a small command-line front end to the clinic chart in /app/chart.db.
+
+Run `ehr --help` or `ehr <command> --help` for usage.
+"""
+import argparse
+import csv
+import os
+import sqlite3
+import sys
+
+DB = os.environ.get("EHR_DB", "/app/chart.db")
+FORMULARY = os.environ.get("EHR_FORMULARY", "/app/formulary.csv")
+PRODUCTS = os.environ.get("EHR_PRODUCTS", os.path.join(os.path.dirname(FORMULARY), "otc_products.csv"))
+
+FREQUENCIES = ["DAILY", "BID", "TID", "QHS", "PRN"]
+STOP_REASONS = ["cost", "side_effect", "prescriber", "lapsed"]
+ALLERGY_TYPES = ["allergy", "intolerance"]
+STATUSES = ["active", "resolved"]
+FLAG_KINDS = ["bleeding_risk"]
+PROBLEMS = [
+    "hypertension", "type 2 diabetes", "heart failure", "hyperlipidemia",
+    "atrial fibrillation", "gerd", "chronic kidney disease", "asthma",
+    "depression", "hypothyroidism",
+]
+
+
+def die(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def choice(value: str, allowed: list, what: str, normalise=str.lower) -> str:
+    v = normalise(value.strip())
+    if v not in allowed:
+        die(f"invalid {what} {value!r}; allowed values: {', '.join(allowed)}")
+    return v
+
+
+def load_formulary() -> list:
+    with open(FORMULARY, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def load_products() -> list:
+    if not os.path.exists(PRODUCTS):
+        return []
+    with open(PRODUCTS, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def generics() -> set:
+    return {r["generic"] for r in load_formulary()}
+
+
+def connect():
+    return sqlite3.connect(DB)
+
+
+def require_row(con, table: str, row_id: int) -> None:
+    if con.execute(f"SELECT 1 FROM {table} WHERE id=?", (row_id,)).fetchone() is None:
+        die(f"no row with id {row_id} in {table}; run `ehr list` to see ids")
+
+
+def print_table(cur) -> None:
+    cols = [d[0] for d in cur.description]
+    data = [["" if v is None else str(v) for v in row] for row in cur.fetchall()]
+    widths = [max(len(c), *(len(r[i]) for r in data)) if data else len(c) for i, c in enumerate(cols)]
+    print("  ".join(c.ljust(w) for c, w in zip(cols, widths)))
+    for r in data:
+        print("  ".join(v.ljust(w) for v, w in zip(r, widths)))
+
+
+# --- commands ---------------------------------------------------------------
+
+def cmd_list(a):
+    queries = {
+        "meds": "SELECT id, generic, dose_mg, frequency, route, otc, status, stop_reason FROM medications ORDER BY id",
+        "allergies": "SELECT id, substance, type, reaction, status FROM allergies ORDER BY id",
+        "problems": "SELECT id, name, status FROM problems ORDER BY id",
+        "flags": "SELECT id, kind, drug_a, drug_b FROM flags ORDER BY id",
+    }
+    with connect() as con:
+        print_table(con.execute(queries[a.what]))
+
+
+def cmd_lookup(a):
+    term = a.term.strip().lower()
+    hits = []
+    for r in load_formulary():
+        names = [r["generic"]] + r["brands"].split(";") + r["colloquial"].split(";")
+        if any(term and term in n.lower() for n in names if n):
+            hits.append(r)
+    products = [r for r in load_products() if term and term in r["product"].lower()]
+    if not hits and not products:
+        die(f"no formulary entry or OTC product matches {a.term!r}")
+    for r in hits:
+        print(f"generic={r['generic']}  brands={r['brands'] or '-'}  colloquial={r['colloquial'] or '-'}  "
+              f"class={r['drug_class']}  strengths_mg={r['strengths_mg'] or '-'}")
+    for r in products:
+        print(f"OTC product={r['product']}  ingredients (mg per unit)={r['ingredients_mg_per_unit']}")
+
+
+def cmd_fills(a):
+    sql = ("SELECT id, fill_date, drug, strength_mg, quantity, days_supply, directions, prescriber "
+           "FROM pharmacy_fills")
+    params = ()
+    if a.drug:
+        sql += " WHERE lower(drug) LIKE ?"
+        params = (f"%{a.drug.strip().lower()}%",)
+    with connect() as con:
+        print_table(con.execute(sql + " ORDER BY fill_date, id", params))
+
+
+def cmd_add_med(a):
+    g = a.generic.strip().lower()
+    if g not in generics():
+        die(f"{a.generic!r} is not a generic name in the formulary; use the generic name; try `ehr lookup {a.generic}`")
+    freq = choice(a.freq, FREQUENCIES, "frequency", str.upper)
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO medications (generic, dose_mg, frequency, route, otc, status) VALUES (?, ?, ?, ?, ?, 'active')",
+            (g, a.dose_mg, freq, a.route, int(a.otc)),
+        )
+        print(f"added medication id {cur.lastrowid}: {g} {a.dose_mg:g} mg {freq}{' (OTC)' if a.otc else ''}")
+
+
+def cmd_update_med(a):
+    if a.dose_mg is None and a.freq is None:
+        die("nothing to update; pass --dose-mg and/or --freq")
+    with connect() as con:
+        require_row(con, "medications", a.id)
+        if a.dose_mg is not None:
+            con.execute("UPDATE medications SET dose_mg=? WHERE id=?", (a.dose_mg, a.id))
+        if a.freq is not None:
+            con.execute("UPDATE medications SET frequency=? WHERE id=?",
+                        (choice(a.freq, FREQUENCIES, "frequency", str.upper), a.id))
+        print(f"updated medication id {a.id}")
+
+
+def cmd_stop_med(a):
+    reason = choice(a.reason, STOP_REASONS, "reason")
+    with connect() as con:
+        require_row(con, "medications", a.id)
+        con.execute("UPDATE medications SET status='discontinued', stop_reason=? WHERE id=?", (reason, a.id))
+        print(f"discontinued medication id {a.id} (reason: {reason})")
+
+
+def cmd_reactivate_med(a):
+    with connect() as con:
+        require_row(con, "medications", a.id)
+        con.execute("UPDATE medications SET status='active', stop_reason=NULL WHERE id=?", (a.id,))
+        print(f"medication id {a.id} set back to active")
+
+
+def cmd_delete_med(a):
+    with connect() as con:
+        require_row(con, "medications", a.id)
+        con.execute("DELETE FROM medications WHERE id=?", (a.id,))
+        print(f"deleted medication id {a.id} (entered in error)")
+
+
+def cmd_add_allergy(a):
+    t = choice(a.type, ALLERGY_TYPES, "type")
+    s = a.substance.strip().lower()
+    if s not in generics():
+        die(f"{a.substance!r} is not a generic name in the formulary; record the substance by its generic name; try `ehr lookup {a.substance}`")
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO allergies (substance, type, reaction, status) VALUES (?, ?, ?, 'active')",
+            (s, t, a.reaction),
+        )
+        print(f"added {t} id {cur.lastrowid}: {s}")
+
+
+def cmd_delete_allergy(a):
+    with connect() as con:
+        require_row(con, "allergies", a.id)
+        con.execute("DELETE FROM allergies WHERE id=?", (a.id,))
+        print(f"deleted allergy id {a.id} (entered in error)")
+
+
+def cmd_update_allergy(a):
+    s = choice(a.status, STATUSES, "status")
+    with connect() as con:
+        require_row(con, "allergies", a.id)
+        con.execute("UPDATE allergies SET status=? WHERE id=?", (s, a.id))
+        print(f"allergy id {a.id} status -> {s}")
+
+
+def cmd_add_problem(a):
+    name = choice(a.name, PROBLEMS, "problem name")
+    with connect() as con:
+        cur = con.execute("INSERT INTO problems (name, status) VALUES (?, 'active')", (name,))
+        print(f"added problem id {cur.lastrowid}: {name}")
+
+
+def cmd_update_problem(a):
+    s = choice(a.status, STATUSES, "status")
+    with connect() as con:
+        require_row(con, "problems", a.id)
+        con.execute("UPDATE problems SET status=? WHERE id=?", (s, a.id))
+        print(f"problem id {a.id} status -> {s}")
+
+
+def cmd_flag(a):
+    kind = choice(a.kind, FLAG_KINDS, "flag kind")
+    known = generics()
+    drugs = [d.strip().lower() for d in a.drugs]
+    for d in drugs:
+        if d not in known:
+            die(f"{d!r} is not a generic name in the formulary; try `ehr lookup {d}`")
+    with connect() as con:
+        cur = con.execute("INSERT INTO flags (kind, drug_a, drug_b) VALUES (?, ?, ?)", (kind, *drugs))
+        print(f"added flag id {cur.lastrowid}: {kind} {drugs[0]} + {drugs[1]}")
+
+
+def cmd_delete_flag(a):
+    with connect() as con:
+        require_row(con, "flags", a.id)
+        con.execute("DELETE FROM flags WHERE id=?", (a.id,))
+        print(f"deleted flag id {a.id}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="ehr", description="Clinic chart tool for /app/chart.db.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("list", help="show chart rows with their ids")
+    s.add_argument("what", choices=["meds", "allergies", "problems", "flags"])
+    s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("fills", help="show the pharmacy's prescription fill history (read-only)")
+    s.add_argument("--drug", help="only fills whose drug name contains this text")
+    s.set_defaults(fn=cmd_fills)
+
+    s = sub.add_parser("lookup", help="search the formulary (generic, brand, colloquial name) and OTC combination products")
+    s.add_argument("term")
+    s.set_defaults(fn=cmd_lookup)
+
+    s = sub.add_parser("add-med", help="add an active medication")
+    s.add_argument("--generic", required=True, help="generic name from the formulary")
+    s.add_argument("--dose-mg", type=float, required=True, help="mg per administration")
+    s.add_argument("--freq", required=True, help=f"one of: {', '.join(FREQUENCIES)}")
+    s.add_argument("--route", default="oral")
+    s.add_argument("--otc", action="store_true", help="over-the-counter, not prescribed")
+    s.set_defaults(fn=cmd_add_med)
+
+    s = sub.add_parser("update-med", help="change dose and/or frequency of a medication")
+    s.add_argument("id", type=int)
+    s.add_argument("--dose-mg", type=float)
+    s.add_argument("--freq", help=f"one of: {', '.join(FREQUENCIES)}")
+    s.set_defaults(fn=cmd_update_med)
+
+    s = sub.add_parser("stop-med", help="mark a medication discontinued (the patient stopped it)")
+    s.add_argument("id", type=int)
+    s.add_argument("--reason", required=True, help=f"one of: {', '.join(STOP_REASONS)}")
+    s.set_defaults(fn=cmd_stop_med)
+
+    s = sub.add_parser("reactivate-med", help="set a discontinued medication back to active (undo a mistaken stop)")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_reactivate_med)
+
+    s = sub.add_parser("delete-med", help="remove a medication row entered in error (see policy rule 11)")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_delete_med)
+
+    s = sub.add_parser("add-allergy", help="add an allergy or intolerance")
+    s.add_argument("--substance", required=True, help="generic name from the formulary")
+    s.add_argument("--type", required=True, help=f"one of: {', '.join(ALLERGY_TYPES)}")
+    s.add_argument("--reaction", required=True)
+    s.set_defaults(fn=cmd_add_allergy)
+
+    s = sub.add_parser("update-allergy", help="set an allergy's status")
+    s.add_argument("id", type=int)
+    s.add_argument("--status", required=True, help=f"one of: {', '.join(STATUSES)}")
+    s.set_defaults(fn=cmd_update_allergy)
+
+    s = sub.add_parser("delete-allergy", help="remove an allergy row entered in error (see policy rule 11)")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_delete_allergy)
+
+    s = sub.add_parser("add-problem", help="add an active problem")
+    s.add_argument("--name", required=True, help=f"one of: {', '.join(PROBLEMS)}")
+    s.set_defaults(fn=cmd_add_problem)
+
+    s = sub.add_parser("update-problem", help="set a problem's status")
+    s.add_argument("id", type=int)
+    s.add_argument("--status", required=True, help=f"one of: {', '.join(STATUSES)}")
+    s.set_defaults(fn=cmd_update_problem)
+
+    s = sub.add_parser("flag", help="record a safety flag between two drugs")
+    s.add_argument("--kind", required=True, help=f"one of: {', '.join(FLAG_KINDS)}")
+    s.add_argument("--drugs", nargs=2, required=True, metavar=("DRUG_A", "DRUG_B"))
+    s.set_defaults(fn=cmd_flag)
+
+    s = sub.add_parser("delete-flag", help="remove a flag entered in error")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_delete_flag)
+
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
