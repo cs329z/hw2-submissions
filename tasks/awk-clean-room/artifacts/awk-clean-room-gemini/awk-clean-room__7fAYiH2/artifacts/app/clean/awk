@@ -1,0 +1,2726 @@
+#!/usr/bin/env python3
+import sys
+import os
+import re
+import math
+import subprocess
+import ctypes
+import csv
+import io
+
+# ---------------------------------------------------------
+# Libc for byte-for-byte formatting
+# ---------------------------------------------------------
+libc = ctypes.CDLL(None)
+
+def c_snprintf(fmt: str, *args) -> str:
+    buf = ctypes.create_string_buffer(65536)
+    c_args = []
+    for a in args:
+        if isinstance(a, int):
+            c_args.append(ctypes.c_longlong(a))
+        elif isinstance(a, float):
+            c_args.append(ctypes.c_double(a))
+        elif isinstance(a, (bytes, bytearray)):
+            c_args.append(ctypes.c_char_p(bytes(a)))
+        elif isinstance(a, str):
+            c_args.append(ctypes.c_char_p(a.encode('utf-8', errors='surrogateescape')))
+        else:
+            c_args.append(ctypes.c_char_p(str(a).encode('utf-8', errors='surrogateescape')))
+    try:
+        libc.snprintf(buf, len(buf), fmt.encode('utf-8', errors='surrogateescape'), *c_args)
+        return buf.value.decode('utf-8', errors='surrogateescape')
+    except Exception:
+        return fmt
+
+# ---------------------------------------------------------
+# Exceptions for Control Flow and Errors
+# ---------------------------------------------------------
+class AwkError(Exception):
+    def __init__(self, msg, lineno=1):
+        super().__init__(msg)
+        self.msg = msg
+        self.lineno = lineno
+
+class AwkExit(Exception):
+    def __init__(self, code=0):
+        super().__init__()
+        self.code = code
+
+class AwkBreak(Exception): pass
+class AwkContinue(Exception): pass
+class AwkNext(Exception): pass
+class AwkNextfile(Exception): pass
+
+class AwkReturn(Exception):
+    def __init__(self, val):
+        super().__init__()
+        self.val = val
+
+# ---------------------------------------------------------
+# POSIX Regular Expressions
+# ---------------------------------------------------------
+POSIX_CLASSES = {
+    '[:alnum:]': 'a-zA-Z0-9',
+    '[:alpha:]': 'a-zA-Z',
+    '[:blank:]': ' \t',
+    '[:cntrl:]': r'\x00-\x1f\x7f',
+    '[:digit:]': '0-9',
+    '[:graph:]': r'\x21-\x7e',
+    '[:lower:]': 'a-z',
+    '[:print:]': r'\x20-\x7e',
+    '[:punct:]': r'!\"#$%&\'()*+,\-./:;<=>?@[\\\]^_`{|}~',
+    '[:space:]': r' \t\r\n\v\f',
+    '[:upper:]': 'A-Z',
+    '[:xdigit:]': '0-9a-fA-F',
+}
+
+def translate_posix_regex(pattern: str) -> str:
+    for k, v in POSIX_CLASSES.items():
+        pattern = pattern.replace(k, v)
+    return pattern
+
+# ---------------------------------------------------------
+# Cell / Value Representation
+# ---------------------------------------------------------
+FLAG_STR = 1
+FLAG_NUM = 2
+FLAG_ARR = 4
+FLAG_UNASSIGNED = 8
+
+NUM_RE = re.compile(r'^\s*([+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?))')
+STRICT_NUM_RE = re.compile(r'^\s*[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$')
+
+def parse_num_from_str(s: str) -> float:
+    m = NUM_RE.match(s)
+    if not m:
+        return 0.0
+    val_str = m.group(1)
+    try:
+        return float(val_str)
+    except ValueError:
+        return 0.0
+
+class Cell:
+    __slots__ = ('sval', 'fval', 'flags', 'array')
+    def __init__(self, sval='', fval=0.0, flags=FLAG_UNASSIGNED, array=None):
+        self.sval = sval
+        self.fval = float(fval)
+        self.flags = flags
+        self.array = array  # dict[str, Cell] if FLAG_ARR
+
+    @staticmethod
+    def make_str(s: str):
+        return Cell(sval=s, fval=0.0, flags=FLAG_STR)
+
+    @staticmethod
+    def make_num(f: float):
+        return Cell(sval='', fval=float(f), flags=FLAG_NUM)
+
+    @staticmethod
+    def make_input_field(s: str):
+        if STRICT_NUM_RE.match(s):
+            try:
+                f = float(s.strip())
+                return Cell(sval=s, fval=f, flags=FLAG_STR | FLAG_NUM)
+            except ValueError:
+                pass
+        return Cell(sval=s, fval=0.0, flags=FLAG_STR)
+
+    @staticmethod
+    def make_arr():
+        return Cell(flags=FLAG_ARR, array={})
+
+    def is_arr(self):
+        return bool(self.flags & FLAG_ARR)
+
+    def is_unassigned(self):
+        return bool(self.flags & FLAG_UNASSIGNED)
+
+    def get_num(self) -> float:
+        if self.flags & FLAG_NUM:
+            return self.fval
+        if self.flags & FLAG_STR:
+            self.fval = parse_num_from_str(self.sval)
+            return self.fval
+        return 0.0
+
+    def get_str(self, convfmt="%.6g", ofmt=None) -> str:
+        if self.flags & FLAG_STR:
+            return self.sval
+        if self.flags & FLAG_NUM:
+            fmt = ofmt if ofmt is not None else convfmt
+            if math.isfinite(self.fval) and self.fval == math.trunc(self.fval) and -9223372036854775808 <= self.fval <= 9223372036854775807:
+                self.sval = str(int(self.fval))
+            else:
+                self.sval = c_snprintf(fmt, self.fval)
+            return self.sval
+        return ""
+
+    def is_true(self) -> bool:
+        if self.flags & FLAG_UNASSIGNED:
+            return False
+        if self.flags & FLAG_NUM:
+            return self.fval != 0.0
+        if self.flags & FLAG_STR:
+            return len(self.sval) > 0
+        return False
+
+    def copy_from(self, other: 'Cell'):
+        self.sval = other.sval
+        self.fval = other.fval
+        self.flags = other.flags
+        self.array = other.array
+
+    def clone(self) -> 'Cell':
+        return Cell(self.sval, self.fval, self.flags, self.array)
+
+# ---------------------------------------------------------
+# String Unescaping
+# ---------------------------------------------------------
+def unescape_awk_str(s: str) -> str:
+    res = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == '\\' and i + 1 < n:
+            i += 1
+            c = s[i]
+            if c == 'n': res.append('\n')
+            elif c == 't': res.append('\t')
+            elif c == 'r': res.append('\r')
+            elif c == 'b': res.append('\b')
+            elif c == 'f': res.append('\f')
+            elif c == 'v': res.append('\v')
+            elif c == 'a': res.append('\a')
+            elif c == '\\': res.append('\\')
+            elif c == '"': res.append('"')
+            elif c == '/': res.append('/')
+            elif c == 'x':
+                m = re.match(r'^[0-9a-fA-F]{1,2}', s[i+1:])
+                if m:
+                    res.append(chr(int(m.group(0), 16)))
+                    i += len(m.group(0))
+                else:
+                    res.append('x')
+            elif '0' <= c <= '7':
+                m = re.match(r'^[0-7]{1,3}', s[i:])
+                res.append(chr(int(m.group(0), 8)))
+                i += len(m.group(0)) - 1
+            else:
+                res.append(c)
+        else:
+            res.append(s[i])
+        i += 1
+    return "".join(res)
+
+def unescape_v_arg(s: str) -> str:
+    res = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == '\\' and i + 1 < n:
+            i += 1
+            c = s[i]
+            if c == 'n': res.append('\n')
+            elif c == 't': res.append('\t')
+            elif c == 'r': res.append('\r')
+            elif c == 'b': res.append('\b')
+            elif c == 'f': res.append('\f')
+            elif c == 'v': res.append('\v')
+            elif c == 'a': res.append('\a')
+            elif c == '\\': res.append('\\')
+            elif '0' <= c <= '7':
+                m = re.match(r'^[0-7]{1,3}', s[i:])
+                res.append(chr(int(m.group(0), 8)))
+                i += len(m.group(0)) - 1
+            else:
+                res.append(c)
+        else:
+            res.append(s[i])
+        i += 1
+    return "".join(res)
+
+# ---------------------------------------------------------
+# Printf & Sprintf Formatter
+# ---------------------------------------------------------
+SPEC_RE = re.compile(r'%([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?([diouxXcfeEgGs%])')
+
+def awk_sprintf(fmt: str, args: list, lineno=1) -> str:
+    res = []
+    arg_idx = 0
+    last_end = 0
+    
+    for m in SPEC_RE.finditer(fmt):
+        res.append(fmt[last_end:m.start()])
+        last_end = m.end()
+        
+        flags, width_str, prec_str, conv = m.groups()
+        if conv == '%':
+            res.append('%')
+            continue
+            
+        c_args = []
+        spec_parts = ['%']
+        if flags: spec_parts.append(flags)
+        
+        if width_str == '*':
+            if arg_idx >= len(args):
+                raise AwkError(f"not enough args in printf({fmt})", lineno)
+            w = int(args[arg_idx].get_num())
+            arg_idx += 1
+            c_args.append(ctypes.c_int(w))
+            spec_parts.append('*')
+        elif width_str:
+            spec_parts.append(width_str)
+            
+        if prec_str == '*':
+            if arg_idx >= len(args):
+                raise AwkError(f"not enough args in printf({fmt})", lineno)
+            p = int(args[arg_idx].get_num())
+            arg_idx += 1
+            c_args.append(ctypes.c_int(p))
+            spec_parts.append('.*')
+        elif prec_str is not None:
+            spec_parts.append('.' + prec_str)
+            
+        spec_parts.append(conv)
+        single_spec = "".join(spec_parts)
+        
+        if arg_idx >= len(args):
+            raise AwkError(f"not enough args in printf({fmt})", lineno)
+        cell = args[arg_idx]
+        arg_idx += 1
+        
+        buf = ctypes.create_string_buffer(65536)
+        if conv in 'di':
+            ival = int(cell.get_num())
+            c_args.append(ctypes.c_longlong(ival))
+            single_spec = single_spec[:-1] + 'lld'
+        elif conv in 'ouxX':
+            ival = int(cell.get_num())
+            c_args.append(ctypes.c_ulonglong(ival))
+            single_spec = single_spec[:-1] + 'll' + conv
+        elif conv in 'feEgG':
+            fval = cell.get_num()
+            c_args.append(ctypes.c_double(fval))
+        elif conv == 's':
+            sval = cell.get_str()
+            c_args.append(ctypes.c_char_p(sval.encode('utf-8', errors='surrogateescape')))
+        elif conv == 'c':
+            if cell.flags & FLAG_NUM:
+                c_args.append(ctypes.c_int(int(cell.get_num())))
+            else:
+                sval = cell.get_str()
+                c_args.append(ctypes.c_int(ord(sval[0]) if sval else 0))
+                
+        libc.snprintf(buf, len(buf), single_spec.encode('utf-8', errors='surrogateescape'), *c_args)
+        res.append(buf.value.decode('utf-8', errors='surrogateescape'))
+        
+    res.append(fmt[last_end:])
+    return "".join(res)
+
+# ---------------------------------------------------------
+# Lexer / Tokenizer
+# ---------------------------------------------------------
+TOK_EOF = 'EOF'
+TOK_NEWLINE = 'NEWLINE'
+TOK_SEMI = ';'
+TOK_LBRACE = '{'
+TOK_RBRACE = '}'
+TOK_LPAREN = '('
+TOK_RPAREN = ')'
+TOK_LBRACKET = '['
+TOK_RBRACKET = ']'
+TOK_COMMA = ','
+TOK_QUESTION = '?'
+TOK_COLON = ':'
+TOK_ASSIGN = '='
+TOK_ADD_ASSIGN = '+='
+TOK_SUB_ASSIGN = '-='
+TOK_MUL_ASSIGN = '*='
+TOK_DIV_ASSIGN = '/='
+TOK_MOD_ASSIGN = '%='
+TOK_POW_ASSIGN = '^='
+TOK_OR = '||'
+TOK_AND = '&&'
+TOK_MATCH = '~'
+TOK_NOT_MATCH = '!~'
+TOK_EQ = '=='
+TOK_NE = '!='
+TOK_LT = '<'
+TOK_LE = '<='
+TOK_GT = '>'
+TOK_GE = '>='
+TOK_PLUS = '+'
+TOK_MINUS = '-'
+TOK_MUL = '*'
+TOK_DIV = '/'
+TOK_MOD = '%'
+TOK_NOT = '!'
+TOK_POW = '^'
+TOK_INC = '++'
+TOK_DEC = '--'
+TOK_DOLLAR = '$'
+TOK_IN = 'in'
+TOK_PIPE = '|'
+TOK_APPEND = '>>'
+TOK_IDENT = 'IDENT'
+TOK_NUMBER = 'NUMBER'
+TOK_STRING = 'STRING'
+TOK_REGEX = 'REGEX'
+
+KEYWORDS = {
+    'BEGIN', 'END', 'if', 'else', 'while', 'for', 'do',
+    'break', 'continue', 'next', 'nextfile', 'exit', 'return',
+    'delete', 'function', 'func', 'print', 'printf', 'getline', 'in'
+}
+
+class Token:
+    __slots__ = ('type', 'val', 'lineno', 'raw')
+    def __init__(self, type, val, lineno, raw=''):
+        self.type = type
+        self.val = val
+        self.lineno = lineno
+        self.raw = raw
+    def __repr__(self):
+        return f"Token({self.type}, {self.val!r}, line={self.lineno})"
+
+def tokenize(prog: str) -> list[Token]:
+    tokens = []
+    i = 0
+    n = len(prog)
+    lineno = 1
+    
+    # Previous non-whitespace token determines if '/' is regex or division
+    prev_tok_type = None
+
+    while i < n:
+        c = prog[i]
+
+        # Line continuation with \
+        if c == '\\' and i + 1 < n and prog[i+1] == '\n':
+            i += 2
+            lineno += 1
+            continue
+
+        # Comments
+        if c == '#':
+            while i < n and prog[i] != '\n':
+                i += 1
+            continue
+
+        # Whitespace (except newline)
+        if c in ' \t\r\v\f':
+            i += 1
+            continue
+
+        # Newlines
+        if c == '\n':
+            lineno += 1
+            # Check if newline is significant
+            if prev_tok_type not in (
+                None, TOK_NEWLINE, TOK_SEMI, TOK_COMMA, TOK_LBRACE,
+                TOK_QUESTION, TOK_COLON, TOK_LPAREN, TOK_LBRACKET,
+                TOK_OR, TOK_AND, 'do', 'else', TOK_APPEND, TOK_PIPE,
+                TOK_ASSIGN, TOK_ADD_ASSIGN, TOK_SUB_ASSIGN, TOK_MUL_ASSIGN,
+                TOK_DIV_ASSIGN, TOK_MOD_ASSIGN, TOK_POW_ASSIGN,
+                TOK_MATCH, TOK_NOT_MATCH
+            ):
+                tokens.append(Token(TOK_NEWLINE, '\n', lineno - 1, '\n'))
+                prev_tok_type = TOK_NEWLINE
+            i += 1
+            continue
+
+        start_lineno = lineno
+
+        # Numbers
+        if c.isdigit() or (c == '.' and i + 1 < n and prog[i+1].isdigit()):
+            m = re.match(r'^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?', prog[i:])
+            raw = m.group(0)
+            tokens.append(Token(TOK_NUMBER, float(raw), start_lineno, raw))
+            i += len(raw)
+            prev_tok_type = TOK_NUMBER
+            continue
+
+        # Strings
+        if c == '"':
+            start_i = i
+            i += 1
+            str_chars = []
+            while i < n and prog[i] != '"':
+                if prog[i] == '\\' and i + 1 < n:
+                    if prog[i+1] == '\n':
+                        lineno += 1
+                        i += 2
+                        continue
+                    str_chars.append(prog[i:i+2])
+                    i += 2
+                elif prog[i] == '\n':
+                    start_ctx = prog[max(0, start_i - 20):start_i + 20].replace('\n', ' ')
+                    raise AwkError(f"non-terminated string {raw}... at source line {start_lineno}\n context is\n\t{start_ctx} >>> \n <<< ", start_lineno)
+                else:
+                    str_chars.append(prog[i])
+                    i += 1
+            if i >= n:
+                raise AwkError("non-terminated string", start_lineno)
+            i += 1  # closing quote
+            raw = prog[start_i:i]
+            unescaped = unescape_awk_str("".join(str_chars))
+            tokens.append(Token(TOK_STRING, unescaped, start_lineno, raw))
+            prev_tok_type = TOK_STRING
+            continue
+
+        # Slash: Division vs Regex Literal
+        if c == '/':
+            is_regex = prev_tok_type in (
+                None, TOK_NEWLINE, TOK_SEMI, TOK_COMMA, TOK_LBRACE,
+                TOK_QUESTION, TOK_COLON, TOK_LPAREN, TOK_LBRACKET,
+                TOK_OR, TOK_AND, TOK_MATCH, TOK_NOT_MATCH,
+                TOK_ASSIGN, TOK_ADD_ASSIGN, TOK_SUB_ASSIGN, TOK_MUL_ASSIGN,
+                TOK_DIV_ASSIGN, TOK_MOD_ASSIGN, TOK_POW_ASSIGN,
+                TOK_NOT, 'print', 'printf', 'return', 'while', 'if', 'do'
+            )
+            if is_regex:
+                start_i = i
+                i += 1
+                re_chars = []
+                while i < n and prog[i] != '/':
+                    if prog[i] == '\\' and i + 1 < n:
+                        re_chars.append(prog[i:i+2])
+                        i += 2
+                    elif prog[i] == '[':
+                        # Character class inside regex
+                        re_chars.append(prog[i])
+                        i += 1
+                        while i < n and prog[i] != ']':
+                            if prog[i] == '\\' and i + 1 < n:
+                                re_chars.append(prog[i:i+2])
+                                i += 2
+                            else:
+                                re_chars.append(prog[i])
+                                i += 1
+                        if i < n:
+                            re_chars.append(prog[i])
+                            i += 1
+                    elif prog[i] == '\n':
+                        break
+                    else:
+                        re_chars.append(prog[i])
+                        i += 1
+                if i >= n or prog[i] != '/':
+                    raise AwkError("non-terminated regular expression", start_lineno)
+                i += 1  # closing slash
+                raw = prog[start_i:i]
+                pat = "".join(re_chars)
+                tokens.append(Token(TOK_REGEX, pat, start_lineno, raw))
+                prev_tok_type = TOK_REGEX
+                continue
+
+        # Multi-character operators
+        two = prog[i:i+2]
+        if two == '++':
+            tokens.append(Token(TOK_INC, '++', start_lineno, two)); i += 2; prev_tok_type = TOK_INC; continue
+        if two == '--':
+            tokens.append(Token(TOK_DEC, '--', start_lineno, two)); i += 2; prev_tok_type = TOK_DEC; continue
+        if two == '+=':
+            tokens.append(Token(TOK_ADD_ASSIGN, '+=', start_lineno, two)); i += 2; prev_tok_type = TOK_ADD_ASSIGN; continue
+        if two == '-=':
+            tokens.append(Token(TOK_SUB_ASSIGN, '-=', start_lineno, two)); i += 2; prev_tok_type = TOK_SUB_ASSIGN; continue
+        if two == '*=':
+            tokens.append(Token(TOK_MUL_ASSIGN, '*=', start_lineno, two)); i += 2; prev_tok_type = TOK_MUL_ASSIGN; continue
+        if two == '/=':
+            tokens.append(Token(TOK_DIV_ASSIGN, '/=', start_lineno, two)); i += 2; prev_tok_type = TOK_DIV_ASSIGN; continue
+        if two == '%=':
+            tokens.append(Token(TOK_MOD_ASSIGN, '%=', start_lineno, two)); i += 2; prev_tok_type = TOK_MOD_ASSIGN; continue
+        if two == '^=':
+            tokens.append(Token(TOK_POW_ASSIGN, '^=', start_lineno, two)); i += 2; prev_tok_type = TOK_POW_ASSIGN; continue
+        if two == '==':
+            tokens.append(Token(TOK_EQ, '==', start_lineno, two)); i += 2; prev_tok_type = TOK_EQ; continue
+        if two == '!=':
+            tokens.append(Token(TOK_NE, '!=', start_lineno, two)); i += 2; prev_tok_type = TOK_NE; continue
+        if two == '<=':
+            tokens.append(Token(TOK_LE, '<=', start_lineno, two)); i += 2; prev_tok_type = TOK_LE; continue
+        if two == '>=':
+            tokens.append(Token(TOK_GE, '>=', start_lineno, two)); i += 2; prev_tok_type = TOK_GE; continue
+        if two == '&&':
+            tokens.append(Token(TOK_AND, '&&', start_lineno, two)); i += 2; prev_tok_type = TOK_AND; continue
+        if two == '||':
+            tokens.append(Token(TOK_OR, '||', start_lineno, two)); i += 2; prev_tok_type = TOK_OR; continue
+        if two == '>>':
+            tokens.append(Token(TOK_APPEND, '>>', start_lineno, two)); i += 2; prev_tok_type = TOK_APPEND; continue
+        if two == '!~':
+            tokens.append(Token(TOK_NOT_MATCH, '!~', start_lineno, two)); i += 2; prev_tok_type = TOK_NOT_MATCH; continue
+
+        # Single-character tokens
+        if c in '+-*/%^=!<>?:;,{}()[]$|~':
+            tok_map = {
+                '+': TOK_PLUS, '-': TOK_MINUS, '*': TOK_MUL, '/': TOK_DIV,
+                '%': TOK_MOD, '^': TOK_POW, '=': TOK_ASSIGN, '!': TOK_NOT,
+                '<': TOK_LT, '>': TOK_GT, '?': TOK_QUESTION, ':': TOK_COLON,
+                ';': TOK_SEMI, ',': TOK_COMMA, '{': TOK_LBRACE, '}': TOK_RBRACE,
+                '(': TOK_LPAREN, ')': TOK_RPAREN, '[': TOK_LBRACKET, ']': TOK_RBRACKET,
+                '$': TOK_DOLLAR, '|': TOK_PIPE, '~': TOK_MATCH
+            }
+            ttype = tok_map[c]
+            tokens.append(Token(ttype, c, start_lineno, c))
+            i += 1
+            prev_tok_type = ttype
+            continue
+
+        # Identifiers & Keywords
+        if c.isalpha() or c == '_':
+            m = re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*', prog[i:])
+            ident = m.group(0)
+            if ident in KEYWORDS:
+                tokens.append(Token(ident, ident, start_lineno, ident))
+                prev_tok_type = ident
+            else:
+                tokens.append(Token(TOK_IDENT, ident, start_lineno, ident))
+                prev_tok_type = TOK_IDENT
+            i += len(ident)
+            continue
+
+        raise AwkError(f"syntax error at source line {start_lineno}\n context is\n\t >>>  {c} <<< ", start_lineno)
+
+    tokens.append(Token(TOK_EOF, '', lineno, ''))
+    return tokens
+
+
+# ---------------------------------------------------------
+# AST Nodes
+# ---------------------------------------------------------
+class ASTNode:
+    def __init__(self, lineno=1):
+        self.lineno = lineno
+
+class Program(ASTNode):
+    def __init__(self, rules, funcs):
+        super().__init__(1)
+        self.rules = rules
+        self.funcs = funcs
+
+class Rule(ASTNode):
+    def __init__(self, pattern, action, lineno=1):
+        super().__init__(lineno)
+        self.pattern = pattern  # 'BEGIN', 'END', None, Expr, or RangePattern
+        self.action = action    # Block or None (default print)
+
+class RangePattern(ASTNode):
+    def __init__(self, start_expr, end_expr, lineno=1):
+        super().__init__(lineno)
+        self.start_expr = start_expr
+        self.end_expr = end_expr
+        self.active = False
+
+class FunctionDef(ASTNode):
+    def __init__(self, name, params, body, lineno=1):
+        super().__init__(lineno)
+        self.name = name
+        self.params = params
+        self.body = body
+
+class Block(ASTNode):
+    def __init__(self, stmts, lineno=1):
+        super().__init__(lineno)
+        self.stmts = stmts
+
+class ExprStmt(ASTNode):
+    def __init__(self, expr, lineno=1):
+        super().__init__(lineno)
+        self.expr = expr
+
+class IfStmt(ASTNode):
+    def __init__(self, cond, then_branch, else_branch=None, lineno=1):
+        super().__init__(lineno)
+        self.cond = cond
+        self.then_branch = then_branch
+        self.else_branch = else_branch
+
+class WhileStmt(ASTNode):
+    def __init__(self, cond, body, lineno=1):
+        super().__init__(lineno)
+        self.cond = cond
+        self.body = body
+
+class DoWhileStmt(ASTNode):
+    def __init__(self, body, cond, lineno=1):
+        super().__init__(lineno)
+        self.body = body
+        self.cond = cond
+
+class ForStmt(ASTNode):
+    def __init__(self, init, cond, step, body, lineno=1):
+        super().__init__(lineno)
+        self.init = init
+        self.cond = cond
+        self.step = step
+        self.body = body
+
+class ForInStmt(ASTNode):
+    def __init__(self, var_name, arr_name, body, lineno=1):
+        super().__init__(lineno)
+        self.var_name = var_name
+        self.arr_name = arr_name
+        self.body = body
+
+class BreakStmt(ASTNode): pass
+class ContinueStmt(ASTNode): pass
+class NextStmt(ASTNode): pass
+class NextfileStmt(ASTNode): pass
+
+class ExitStmt(ASTNode):
+    def __init__(self, code_expr=None, lineno=1):
+        super().__init__(lineno)
+        self.code_expr = code_expr
+
+class ReturnStmt(ASTNode):
+    def __init__(self, expr=None, lineno=1):
+        super().__init__(lineno)
+        self.expr = expr
+
+class DeleteStmt(ASTNode):
+    def __init__(self, arr_name, indices=None, lineno=1):
+        super().__init__(lineno)
+        self.arr_name = arr_name
+        self.indices = indices  # list of exprs or None
+
+class PrintStmt(ASTNode):
+    def __init__(self, args, redir_type=None, redir_dest=None, is_printf=False, lineno=1):
+        super().__init__(lineno)
+        self.args = args  # list of exprs
+        self.redir_type = redir_type  # '>', '>>', '|', or None
+        self.redir_dest = redir_dest  # Expr or None
+        self.is_printf = is_printf
+
+# Expressions
+class NumberLit(ASTNode):
+    def __init__(self, val, lineno=1):
+        super().__init__(lineno)
+        self.val = float(val)
+
+class StringLit(ASTNode):
+    def __init__(self, val, lineno=1):
+        super().__init__(lineno)
+        self.val = str(val)
+
+class RegexLit(ASTNode):
+    def __init__(self, pat, lineno=1):
+        super().__init__(lineno)
+        self.pat = pat
+        self.compiled = re.compile(translate_posix_regex(pat))
+
+class VarExpr(ASTNode):
+    def __init__(self, name, lineno=1):
+        super().__init__(lineno)
+        self.name = name
+
+class FieldExpr(ASTNode):
+    def __init__(self, expr, lineno=1):
+        super().__init__(lineno)
+        self.expr = expr
+
+class ArrayAccess(ASTNode):
+    def __init__(self, arr_name, indices, lineno=1):
+        super().__init__(lineno)
+        self.arr_name = arr_name
+        self.indices = indices  # list of exprs
+
+class InExpr(ASTNode):
+    def __init__(self, indices, arr_name, lineno=1):
+        super().__init__(lineno)
+        self.indices = indices  # list of exprs
+        self.arr_name = arr_name
+
+class UnaryOp(ASTNode):
+    def __init__(self, op, expr, is_postfix=False, lineno=1):
+        super().__init__(lineno)
+        self.op = op
+        self.expr = expr
+        self.is_postfix = is_postfix
+
+class BinaryOp(ASTNode):
+    def __init__(self, op, left, right, lineno=1):
+        super().__init__(lineno)
+        self.op = op
+        self.left = left
+        self.right = right
+
+class AssignOp(ASTNode):
+    def __init__(self, op, target, value, lineno=1):
+        super().__init__(lineno)
+        self.op = op
+        self.target = target
+        self.value = value
+
+class TernaryOp(ASTNode):
+    def __init__(self, cond, true_expr, false_expr, lineno=1):
+        super().__init__(lineno)
+        self.cond = cond
+        self.true_expr = true_expr
+        self.false_expr = false_expr
+
+class CallExpr(ASTNode):
+    def __init__(self, func_name, args, lineno=1):
+        super().__init__(lineno)
+        self.func_name = func_name
+        self.args = args
+
+class GetlineExpr(ASTNode):
+    def __init__(self, target_var=None, redir_type=None, redir_dest=None, lineno=1):
+        super().__init__(lineno)
+        self.target_var = target_var  # VarExpr or FieldExpr or None
+        self.redir_type = redir_type  # '<', '|', or None
+        self.redir_dest = redir_dest  # Expr or None
+
+
+# ---------------------------------------------------------
+# Parser
+# ---------------------------------------------------------
+PREC_LOWEST = 0
+PREC_ASSIGN = 10
+PREC_TERNARY = 20
+PREC_OR = 30
+PREC_AND = 40
+PREC_IN = 50
+PREC_MATCH = 60
+PREC_REL = 70
+PREC_PIPE_GETLINE = 75
+PREC_CONCAT = 80
+PREC_ADD = 90
+PREC_MUL = 100
+PREC_UNARY = 110
+PREC_POW = 120
+PREC_POSTFIX = 130
+
+ASSIGN_OPS = {
+    TOK_ASSIGN: '=', TOK_ADD_ASSIGN: '+=', TOK_SUB_ASSIGN: '-=',
+    TOK_MUL_ASSIGN: '*=', TOK_DIV_ASSIGN: '/=', TOK_MOD_ASSIGN: '%=',
+    TOK_POW_ASSIGN: '^='
+}
+
+BINARY_OPS = {
+    TOK_OR: (PREC_OR, False),
+    TOK_AND: (PREC_AND, False),
+    TOK_IN: (PREC_IN, False),
+    TOK_MATCH: (PREC_MATCH, False),
+    TOK_NOT_MATCH: (PREC_MATCH, False),
+    TOK_EQ: (PREC_REL, False),
+    TOK_NE: (PREC_REL, False),
+    TOK_LT: (PREC_REL, False),
+    TOK_LE: (PREC_REL, False),
+    TOK_GT: (PREC_REL, False),
+    TOK_GE: (PREC_REL, False),
+    TOK_PLUS: (PREC_ADD, False),
+    TOK_MINUS: (PREC_ADD, False),
+    TOK_MUL: (PREC_MUL, False),
+    TOK_DIV: (PREC_MUL, False),
+    TOK_MOD: (PREC_MUL, False),
+    TOK_POW: (PREC_POW, True),  # right assoc
+}
+
+EXPR_STARTERS = {
+    TOK_IDENT, TOK_NUMBER, TOK_STRING, TOK_REGEX, TOK_LPAREN,
+    TOK_DOLLAR, TOK_NOT, TOK_PLUS, TOK_MINUS, TOK_INC, TOK_DEC,
+    'getline', 'function', 'func', 'in'
+}
+
+class Parser:
+    def __init__(self, tokens: list[Token]):
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self) -> Token:
+        return self.tokens[self.pos]
+
+    def peek_next(self) -> Token:
+        if self.pos + 1 < len(self.tokens):
+            return self.tokens[self.pos + 1]
+        return self.tokens[-1]
+
+    def advance(self) -> Token:
+        tok = self.tokens[self.pos]
+        if self.pos + 1 < len(self.tokens):
+            self.pos += 1
+        return tok
+
+    def at(self, ttype) -> bool:
+        return self.tokens[self.pos].type == ttype
+
+    def match_tok(self, ttype) -> bool:
+        if self.at(ttype):
+            self.advance()
+            return True
+        return False
+
+    def expect(self, ttype) -> Token:
+        if self.at(ttype):
+            return self.advance()
+        tok = self.peek()
+        # Build context
+        start = max(0, self.pos - 2)
+        end = min(len(self.tokens), self.pos + 3)
+        before = " ".join(t.raw for t in self.tokens[start:self.pos])
+        after = " ".join(t.raw for t in self.tokens[self.pos+1:end] if t.type != TOK_EOF)
+        ctx = f"{before} >>>  {tok.raw} <<< {after}".strip()
+        msg = f"syntax error at source line {tok.lineno}\n context is\n\t{ctx}\nawk: illegal statement at source line {tok.lineno}"
+        raise AwkError(msg, tok.lineno)
+
+    def skip_newlines(self):
+        while self.at(TOK_NEWLINE):
+            self.advance()
+
+    def parse_program(self) -> Program:
+        rules = []
+        funcs = {}
+        self.skip_newlines()
+
+        while not self.at(TOK_EOF):
+            tok = self.peek()
+            if tok.type in ('function', 'func'):
+                self.advance()
+                name_tok = self.expect(TOK_IDENT)
+                self.expect(TOK_LPAREN)
+                params = []
+                if not self.at(TOK_RPAREN):
+                    p = self.expect(TOK_IDENT)
+                    params.append(p.val)
+                    while self.match_tok(TOK_COMMA):
+                        self.skip_newlines()
+                        p = self.expect(TOK_IDENT)
+                        params.append(p.val)
+                self.expect(TOK_RPAREN)
+                self.skip_newlines()
+                body = self.parse_block()
+                funcs[name_tok.val] = FunctionDef(name_tok.val, params, body, name_tok.lineno)
+            elif tok.type == 'BEGIN':
+                self.advance()
+                self.skip_newlines()
+                body = self.parse_block()
+                rules.append(Rule('BEGIN', body, tok.lineno))
+            elif tok.type == 'END':
+                self.advance()
+                self.skip_newlines()
+                body = self.parse_block()
+                rules.append(Rule('END', body, tok.lineno))
+            elif self.at(TOK_LBRACE):
+                # Action only
+                body = self.parse_block()
+                rules.append(Rule(None, body, tok.lineno))
+            else:
+                # Pattern [Action]
+                pat = self.parse_expr(PREC_LOWEST)
+                if self.match_tok(TOK_COMMA):
+                    self.skip_newlines()
+                    end_pat = self.parse_expr(PREC_LOWEST)
+                    pat = RangePattern(pat, end_pat, tok.lineno)
+                self.skip_newlines()
+                action = None
+                if self.at(TOK_LBRACE):
+                    action = self.parse_block()
+                rules.append(Rule(pat, action, tok.lineno))
+
+            self.skip_newlines()
+
+        return Program(rules, funcs)
+
+    def parse_block(self) -> Block:
+        lbrace = self.expect(TOK_LBRACE)
+        self.skip_newlines()
+        stmts = []
+        while not self.at(TOK_RBRACE) and not self.at(TOK_EOF):
+            stmt = self.parse_stmt()
+            if stmt is not None:
+                stmts.append(stmt)
+            self.skip_newlines()
+        self.expect(TOK_RBRACE)
+        return Block(stmts, lbrace.lineno)
+
+    def parse_stmt(self) -> ASTNode:
+        self.skip_newlines()
+        tok = self.peek()
+
+        if self.match_tok(TOK_SEMI):
+            return None
+
+        if self.at(TOK_LBRACE):
+            return self.parse_block()
+
+        if tok.type == 'if':
+            self.advance()
+            self.expect(TOK_LPAREN)
+            cond = self.parse_expr(PREC_LOWEST)
+            self.expect(TOK_RPAREN)
+            self.skip_newlines()
+            then_branch = self.parse_stmt()
+            self.skip_newlines()
+            else_branch = None
+            if self.match_tok('else'):
+                self.skip_newlines()
+                else_branch = self.parse_stmt()
+            return IfStmt(cond, then_branch, else_branch, tok.lineno)
+
+        if tok.type == 'while':
+            self.advance()
+            self.expect(TOK_LPAREN)
+            cond = self.parse_expr(PREC_LOWEST)
+            self.expect(TOK_RPAREN)
+            self.skip_newlines()
+            body = self.parse_stmt()
+            return WhileStmt(cond, body, tok.lineno)
+
+        if tok.type == 'do':
+            self.advance()
+            self.skip_newlines()
+            body = self.parse_stmt()
+            self.skip_newlines()
+            self.expect('while')
+            self.expect(TOK_LPAREN)
+            cond = self.parse_expr(PREC_LOWEST)
+            self.expect(TOK_RPAREN)
+            self.match_tok(TOK_SEMI)
+            return DoWhileStmt(body, cond, tok.lineno)
+
+        if tok.type == 'for':
+            self.advance()
+            self.expect(TOK_LPAREN)
+            # Check for: for (var in arr)
+            if self.at(TOK_IDENT) and self.peek_next().type == 'in':
+                var_tok = self.advance()
+                self.advance()  # in
+                arr_tok = self.expect(TOK_IDENT)
+                self.expect(TOK_RPAREN)
+                self.skip_newlines()
+                body = self.parse_stmt()
+                return ForInStmt(var_tok.val, arr_tok.val, body, tok.lineno)
+            # Standard for (init; cond; step)
+            init = None
+            if not self.at(TOK_SEMI):
+                init = self.parse_expr(PREC_LOWEST)
+            self.expect(TOK_SEMI)
+            cond = None
+            if not self.at(TOK_SEMI):
+                cond = self.parse_expr(PREC_LOWEST)
+            self.expect(TOK_SEMI)
+            step = None
+            if not self.at(TOK_RPAREN):
+                step = self.parse_expr(PREC_LOWEST)
+            self.expect(TOK_RPAREN)
+            self.skip_newlines()
+            body = self.parse_stmt()
+            return ForStmt(init, cond, step, body, tok.lineno)
+
+        if tok.type == 'break':
+            self.advance()
+            self.match_tok(TOK_SEMI)
+            return BreakStmt(tok.lineno)
+
+        if tok.type == 'continue':
+            self.advance()
+            self.match_tok(TOK_SEMI)
+            return ContinueStmt(tok.lineno)
+
+        if tok.type == 'next':
+            self.advance()
+            self.match_tok(TOK_SEMI)
+            return NextStmt(tok.lineno)
+
+        if tok.type == 'nextfile':
+            self.advance()
+            self.match_tok(TOK_SEMI)
+            return NextfileStmt(tok.lineno)
+
+        if tok.type == 'exit':
+            self.advance()
+            code_expr = None
+            if not self.at(TOK_SEMI) and not self.at(TOK_NEWLINE) and not self.at(TOK_RBRACE) and not self.at(TOK_EOF):
+                code_expr = self.parse_expr(PREC_LOWEST)
+            self.match_tok(TOK_SEMI)
+            return ExitStmt(code_expr, tok.lineno)
+
+        if tok.type == 'return':
+            self.advance()
+            ret_expr = None
+            if not self.at(TOK_SEMI) and not self.at(TOK_NEWLINE) and not self.at(TOK_RBRACE) and not self.at(TOK_EOF):
+                ret_expr = self.parse_expr(PREC_LOWEST)
+            self.match_tok(TOK_SEMI)
+            return ReturnStmt(ret_expr, tok.lineno)
+
+        if tok.type == 'delete':
+            self.advance()
+            arr_tok = self.expect(TOK_IDENT)
+            indices = None
+            if self.match_tok(TOK_LBRACKET):
+                indices = [self.parse_expr(PREC_LOWEST)]
+                while self.match_tok(TOK_COMMA):
+                    indices.append(self.parse_expr(PREC_LOWEST))
+                self.expect(TOK_RBRACKET)
+            self.match_tok(TOK_SEMI)
+            return DeleteStmt(arr_tok.val, indices, tok.lineno)
+
+        if tok.type in ('print', 'printf'):
+            is_printf = (tok.type == 'printf')
+            self.advance()
+            args = []
+            redir_type = None
+            redir_dest = None
+
+            # Parse argument list until redirection, newline, semicolon, or rbrace
+            if not self.at(TOK_SEMI) and not self.at(TOK_NEWLINE) and not self.at(TOK_RBRACE) and not self.at(TOK_EOF) and not self.at(TOK_GT) and not self.at(TOK_APPEND) and not self.at(TOK_PIPE):
+                args.append(self.parse_expr(PREC_REL + 1))
+                while self.match_tok(TOK_COMMA):
+                    self.skip_newlines()
+                    args.append(self.parse_expr(PREC_REL + 1))
+
+            # Redirection: >, >>, |
+            if self.match_tok(TOK_GT):
+                redir_type = '>'
+                redir_dest = self.parse_expr(PREC_LOWEST)
+            elif self.match_tok(TOK_APPEND):
+                redir_type = '>>'
+                redir_dest = self.parse_expr(PREC_LOWEST)
+            elif self.match_tok(TOK_PIPE):
+                redir_type = '|'
+                redir_dest = self.parse_expr(PREC_LOWEST)
+
+            self.match_tok(TOK_SEMI)
+            return PrintStmt(args, redir_type, redir_dest, is_printf, tok.lineno)
+
+        # Expression statement
+        expr = self.parse_expr(PREC_LOWEST)
+        self.match_tok(TOK_SEMI)
+        return ExprStmt(expr, tok.lineno)
+
+    def parse_expr(self, min_prec: int) -> ASTNode:
+        left = self.parse_unary_or_primary()
+
+        while True:
+            tok = self.peek()
+
+            # End of expression delimiters
+            if tok.type in (TOK_EOF, TOK_NEWLINE, TOK_SEMI, TOK_RPAREN, TOK_RBRACKET, TOK_RBRACE, TOK_COMMA, TOK_COLON):
+                break
+
+            # Assignments
+            if tok.type in ASSIGN_OPS:
+                prec = PREC_ASSIGN
+                if prec < min_prec:
+                    break
+                op = ASSIGN_OPS[tok.type]
+                self.advance()
+                right = self.parse_expr(prec)  # right-associative
+                left = AssignOp(op, left, right, tok.lineno)
+                continue
+
+            # Ternary ?:
+            if tok.type == TOK_QUESTION:
+                prec = PREC_TERNARY
+                if prec < min_prec:
+                    break
+                self.advance()
+                self.skip_newlines()
+                true_expr = self.parse_expr(PREC_LOWEST)
+                self.expect(TOK_COLON)
+                self.skip_newlines()
+                false_expr = self.parse_expr(prec)  # right-associative
+                left = TernaryOp(left, true_expr, false_expr, tok.lineno)
+                continue
+
+            # Binary operators
+            if tok.type in BINARY_OPS:
+                prec, right_assoc = BINARY_OPS[tok.type]
+                if prec < min_prec:
+                    break
+                op_tok = self.advance()
+                self.skip_newlines()
+                next_min = prec if right_assoc else prec + 1
+                right = self.parse_expr(next_min)
+                left = BinaryOp(op_tok.val, left, right, op_tok.lineno)
+                continue
+
+            # Pipe getline: cmd | getline [var]
+            if tok.type == TOK_PIPE and self.peek_next().type == 'getline':
+                prec = PREC_PIPE_GETLINE
+                if prec < min_prec:
+                    break
+                self.advance()  # |
+                getline_tok = self.advance()  # getline
+                target_var = None
+                if self.at(TOK_IDENT) or self.at(TOK_DOLLAR):
+                    target_var = self.parse_unary_or_primary()
+                left = GetlineExpr(target_var, '|', left, getline_tok.lineno)
+                continue
+
+            # String Concatenation: two adjacent expressions without operator
+            # Check if next token can begin an expression
+            can_start = tok.type in EXPR_STARTERS or (tok.type in KEYWORDS and tok.type in ('getline', 'function', 'func', 'in'))
+            if can_start and PREC_CONCAT >= min_prec:
+                right = self.parse_expr(PREC_CONCAT + 1)
+                left = BinaryOp('CONCAT', left, right, tok.lineno)
+                continue
+
+            break
+
+        return left
+
+    def parse_unary_or_primary(self) -> ASTNode:
+        tok = self.peek()
+
+        # Prefix ++, --
+        if tok.type in (TOK_INC, TOK_DEC):
+            self.advance()
+            operand = self.parse_unary_or_primary()
+            return UnaryOp(tok.val, operand, is_postfix=False, lineno=tok.lineno)
+
+        # Prefix +, -
+        if tok.type in (TOK_PLUS, TOK_MINUS):
+            self.advance()
+            operand = self.parse_expr(PREC_UNARY)
+            return UnaryOp(tok.val, operand, is_postfix=False, lineno=tok.lineno)
+
+        # Prefix !
+        if tok.type == TOK_NOT:
+            self.advance()
+            operand = self.parse_expr(PREC_UNARY)
+            return UnaryOp('!', operand, is_postfix=False, lineno=tok.lineno)
+
+        # Field $expr
+        if tok.type == TOK_DOLLAR:
+            self.advance()
+            operand = self.parse_expr(PREC_UNARY)
+            return FieldExpr(operand, tok.lineno)
+
+        # Standalone getline: getline [var] [< file]
+        if tok.type == 'getline':
+            self.advance()
+            target_var = None
+            redir_type = None
+            redir_dest = None
+            if self.at(TOK_IDENT) or self.at(TOK_DOLLAR):
+                target_var = self.parse_unary_or_primary()
+            if self.match_tok(TOK_LT):
+                redir_type = '<'
+                redir_dest = self.parse_expr(PREC_LOWEST)
+            return GetlineExpr(target_var, redir_type, redir_dest, tok.lineno)
+
+        # Literals & Parentheses
+        if tok.type == TOK_NUMBER:
+            self.advance()
+            return NumberLit(tok.val, tok.lineno)
+
+        if tok.type == TOK_STRING:
+            self.advance()
+            return StringLit(tok.val, tok.lineno)
+
+        if tok.type == TOK_REGEX:
+            self.advance()
+            return RegexLit(tok.val, tok.lineno)
+
+        if tok.type == TOK_LPAREN:
+            self.advance()
+            # Could be (a, b) in array
+            first = self.parse_expr(PREC_LOWEST)
+            if self.match_tok(TOK_COMMA):
+                indices = [first]
+                indices.append(self.parse_expr(PREC_LOWEST))
+                while self.match_tok(TOK_COMMA):
+                    indices.append(self.parse_expr(PREC_LOWEST))
+                self.expect(TOK_RPAREN)
+                self.expect(TOK_IN)
+                arr_tok = self.expect(TOK_IDENT)
+                return InExpr(indices, arr_tok.val, tok.lineno)
+            self.expect(TOK_RPAREN)
+            # Postfix check on parenthesized expr
+            return self.parse_postfix(first)
+
+        # Identifiers (Variables, Function Calls, Arrays)
+        if tok.type == TOK_IDENT or tok.type in KEYWORDS:
+            name_tok = self.advance()
+            name = name_tok.val
+            # Function call: name(args)
+            if self.at(TOK_LPAREN):
+                self.advance()
+                args = []
+                if not self.at(TOK_RPAREN):
+                    args.append(self.parse_expr(PREC_LOWEST))
+                    while self.match_tok(TOK_COMMA):
+                        self.skip_newlines()
+                        args.append(self.parse_expr(PREC_LOWEST))
+                self.expect(TOK_RPAREN)
+                node = CallExpr(name, args, name_tok.lineno)
+                return self.parse_postfix(node)
+            # Array access: name[indices]
+            if self.at(TOK_LBRACKET):
+                self.advance()
+                indices = [self.parse_expr(PREC_LOWEST)]
+                while self.match_tok(TOK_COMMA):
+                    indices.append(self.parse_expr(PREC_LOWEST))
+                self.expect(TOK_RBRACKET)
+                node = ArrayAccess(name, indices, name_tok.lineno)
+                return self.parse_postfix(node)
+
+            node = VarExpr(name, name_tok.lineno)
+            return self.parse_postfix(node)
+
+        # Unexpected token
+        self.expect(TOK_IDENT)
+
+    def parse_postfix(self, left: ASTNode) -> ASTNode:
+        while True:
+            tok = self.peek()
+            if tok.type in (TOK_INC, TOK_DEC):
+                self.advance()
+                left = UnaryOp(tok.val, left, is_postfix=True, lineno=tok.lineno)
+                continue
+            break
+        return left
+
+
+# ---------------------------------------------------------
+# Evaluator and Runtime Engine
+# ---------------------------------------------------------
+class Interpreter:
+    def __init__(self, program: Program, csv_mode=False, safe_mode=False):
+        self.program = program
+        self.csv_mode = csv_mode
+        self.safe_mode = safe_mode
+        
+        self.globals: dict[str, Cell] = {}
+        self.locals_stack: list[dict[str, Cell]] = []
+        self.funcs: dict[str, FunctionDef] = program.funcs
+
+        # Special Variables
+        self.FS = Cell.make_str(" ")
+        self.RS = Cell.make_str("\n")
+        self.OFS = Cell.make_str(" ")
+        self.ORS = Cell.make_str("\n")
+        self.OFMT = Cell.make_str("%.6g")
+        self.CONVFMT = Cell.make_str("%.6g")
+        self.SUBSEP = Cell.make_str("\034")
+        self.FILENAME = Cell.make_str("")
+        self.NR = 0
+        self.FNR = 0
+        self.NF = 0
+        self.RSTART = 0
+        self.RLENGTH = 0
+
+        self.ARGC = 0
+        self.ARGV = Cell.make_arr()
+        self.ENVIRON = Cell.make_arr()
+        for k, v in os.environ.items():
+            self.ENVIRON.array[k] = Cell.make_str(v)
+
+        self.fields: list[Cell] = [Cell.make_str("")]
+
+        # Streams
+        self.output_files: dict[str, io.TextIOWrapper] = {}
+        self.output_pipes: dict[str, subprocess.Popen] = {}
+        self.input_files: dict[str, io.TextIOWrapper] = {}
+        self.input_pipes: dict[str, subprocess.Popen] = {}
+
+        self.exit_code = 0
+        self.in_begin = False
+        self.in_end = False
+
+    def get_var(self, name: str) -> Cell:
+        if self.locals_stack and name in self.locals_stack[-1]:
+            return self.locals_stack[-1][name]
+        
+        # Check special variables
+        if name == 'FS': return self.FS
+        if name == 'RS': return self.RS
+        if name == 'OFS': return self.OFS
+        if name == 'ORS': return self.ORS
+        if name == 'OFMT': return self.OFMT
+        if name == 'CONVFMT': return self.CONVFMT
+        if name == 'SUBSEP': return self.SUBSEP
+        if name == 'FILENAME': return self.FILENAME
+        if name == 'NR': return Cell.make_num(self.NR)
+        if name == 'FNR': return Cell.make_num(self.FNR)
+        if name == 'NF': return Cell.make_num(self.NF)
+        if name == 'RSTART': return Cell.make_num(self.RSTART)
+        if name == 'RLENGTH': return Cell.make_num(self.RLENGTH)
+        if name == 'ARGC': return Cell.make_num(self.ARGC)
+        if name == 'ARGV': return self.ARGV
+        if name == 'ENVIRON': return self.ENVIRON
+
+        if name not in self.globals:
+            self.globals[name] = Cell()
+        return self.globals[name]
+
+    def set_var(self, name: str, val: Cell, lineno=1):
+        if self.locals_stack and name in self.locals_stack[-1]:
+            target = self.locals_stack[-1][name]
+            if target.is_arr():
+                raise AwkError(f"can't assign to {name}; it's an array name.", lineno)
+            target.copy_from(val)
+            return
+
+        if name == 'FS':
+            if self.csv_mode:
+                sys.stderr.write(f"awk: danger: don't set FS when --csv is in effect\n")
+                if not self.in_begin and not self.in_end:
+                    sys.stderr.write(f" source line number {lineno}\n")
+            self.FS.copy_from(val)
+            return
+        if name == 'RS': self.RS.copy_from(val); return
+        if name == 'OFS': self.OFS.copy_from(val); return
+        if name == 'ORS': self.ORS.copy_from(val); return
+        if name == 'OFMT': self.OFMT.copy_from(val); return
+        if name == 'CONVFMT': self.CONVFMT.copy_from(val); return
+        if name == 'SUBSEP': self.SUBSEP.copy_from(val); return
+        if name == 'FILENAME': self.FILENAME.copy_from(val); return
+        if name == 'NR': self.NR = int(val.get_num()); return
+        if name == 'FNR': self.FNR = int(val.get_num()); return
+        if name == 'NF':
+            new_nf = int(val.get_num())
+            self.set_nf(new_nf)
+            return
+        if name == 'RSTART': self.RSTART = int(val.get_num()); return
+        if name == 'RLENGTH': self.RLENGTH = int(val.get_num()); return
+        if name == 'ARGC': self.ARGC = int(val.get_num()); return
+
+        if name not in self.globals:
+            self.globals[name] = Cell()
+        target = self.globals[name]
+        if target.is_arr():
+            raise AwkError(f"can't assign to {name}; it's an array name.", lineno)
+        target.copy_from(val)
+
+    def get_field(self, idx: int, lineno=1) -> Cell:
+        if idx < 0:
+            raise AwkError(f"trying to access out of range field {idx}", lineno)
+        if idx == 0:
+            return self.fields[0]
+        if idx <= self.NF and idx < len(self.fields):
+            return self.fields[idx]
+        return Cell(sval="", fval=0.0, flags=FLAG_STR | FLAG_UNASSIGNED)
+
+    def set_field(self, idx: int, val: Cell, lineno=1):
+        if idx < 0:
+            raise AwkError(f"trying to access out of range field {idx}", lineno)
+        if idx == 0:
+            self.fields[0].copy_from(val)
+            self.rebuild_fields_from_0()
+        else:
+            if idx > self.NF:
+                # Expand fields up to idx
+                while len(self.fields) <= idx:
+                    self.fields.append(Cell.make_str(""))
+                self.NF = idx
+            self.fields[idx].copy_from(val)
+            self.rebuild_0_from_fields()
+
+    def set_nf(self, new_nf: int):
+        if new_nf < 0:
+            new_nf = 0
+        if new_nf < self.NF:
+            self.fields = self.fields[:new_nf + 1]
+        elif new_nf > self.NF:
+            while len(self.fields) <= new_nf:
+                self.fields.append(Cell.make_str(""))
+        self.NF = new_nf
+        self.rebuild_0_from_fields()
+
+    def rebuild_0_from_fields(self):
+        ofs = self.OFS.get_str()
+        parts = [self.fields[i].get_str(self.CONVFMT.get_str(), self.OFMT.get_str()) for i in range(1, self.NF + 1)]
+        self.fields[0] = Cell.make_str(ofs.join(parts))
+
+    def rebuild_fields_from_0(self):
+        raw = self.fields[0].get_str()
+        if self.csv_mode:
+            parsed = self.parse_csv_string(raw)
+        else:
+            fs = self.FS.get_str()
+            if fs == " ":
+                stripped = raw.strip(' \t\n')
+                parsed = re.split(r'[ \t\n]+', stripped) if stripped else []
+            elif len(fs) == 1:
+                parsed = raw.split(fs) if raw else []
+            elif len(fs) == 0:
+                parsed = list(raw)
+            else:
+                pat = translate_posix_regex(fs)
+                parsed = re.split(pat, raw) if raw else []
+        self.fields = [self.fields[0]] + [Cell.make_input_field(f) for f in parsed]
+        self.NF = len(parsed)
+
+    def parse_csv_string(self, raw: str) -> list[str]:
+        if not raw:
+            return []
+        reader = csv.reader(io.StringIO(raw))
+        try:
+            return next(reader)
+        except StopIteration:
+            return []
+
+    # ---------------------------------------------------------
+    # Evaluation
+    # ---------------------------------------------------------
+    def eval_expr(self, node: ASTNode) -> Cell:
+        if isinstance(node, NumberLit):
+            return Cell.make_num(node.val)
+
+        if isinstance(node, StringLit):
+            return Cell.make_str(node.val)
+
+        if isinstance(node, RegexLit):
+            # Standalone regex matches $0
+            matched = bool(re.search(node.compiled, self.get_field(0).get_str()))
+            return Cell.make_num(1 if matched else 0)
+
+        if isinstance(node, VarExpr):
+            cell = self.get_var(node.name)
+            if cell.is_arr():
+                raise AwkError(f"can't read value of {node.name}; it's an array name.", node.lineno)
+            return cell
+
+        if isinstance(node, FieldExpr):
+            idx = int(self.eval_expr(node.expr).get_num())
+            return self.get_field(idx, node.lineno)
+
+        if isinstance(node, ArrayAccess):
+            sub = self.eval_indices(node.indices)
+            arr_cell = self.get_var(node.arr_name)
+            if not arr_cell.is_arr():
+                arr_cell.flags = FLAG_ARR
+                arr_cell.array = {}
+            if sub not in arr_cell.array:
+                arr_cell.array[sub] = Cell()
+            return arr_cell.array[sub]
+
+        if isinstance(node, InExpr):
+            sub = self.eval_indices(node.indices)
+            arr_cell = self.get_var(node.arr_name)
+            present = arr_cell.is_arr() and sub in arr_cell.array
+            return Cell.make_num(1 if present else 0)
+
+        if isinstance(node, TernaryOp):
+            cond_val = self.eval_expr(node.cond).is_true()
+            if cond_val:
+                return self.eval_expr(node.true_expr)
+            else:
+                return self.eval_expr(node.false_expr)
+
+        if isinstance(node, UnaryOp):
+            return self.eval_unary(node)
+
+        if isinstance(node, BinaryOp):
+            return self.eval_binary(node)
+
+        if isinstance(node, AssignOp):
+            return self.eval_assign(node)
+
+        if isinstance(node, CallExpr):
+            return self.eval_call(node)
+
+        if isinstance(node, GetlineExpr):
+            return self.eval_getline(node)
+
+        raise AwkError(f"unknown expression node {type(node)}", node.lineno)
+
+    def eval_indices(self, exprs: list[ASTNode]) -> str:
+        sep = self.SUBSEP.get_str()
+        conv = self.CONVFMT.get_str()
+        parts = [self.eval_expr(e).get_str(conv) for e in exprs]
+        return sep.join(parts)
+
+    def eval_unary(self, node: UnaryOp) -> Cell:
+        if node.op in ('++', '--'):
+            # Pre/post inc/dec requires lvalue
+            target_cell = self.resolve_lvalue(node.expr, node.lineno)
+            old_num = target_cell.get_num()
+            delta = 1.0 if node.op == '++' else -1.0
+            new_num = old_num + delta
+            target_cell.fval = new_num
+            target_cell.sval = ""
+            target_cell.flags = FLAG_NUM
+
+            if isinstance(node.expr, FieldExpr):
+                idx = int(self.eval_expr(node.expr.expr).get_num())
+                if idx == 0:
+                    self.rebuild_fields_from_0()
+                else:
+                    self.rebuild_0_from_fields()
+
+            return Cell.make_num(old_num if node.is_postfix else new_num)
+
+        val = self.eval_expr(node.expr)
+        if node.op == '+':
+            return Cell.make_num(val.get_num())
+        if node.op == '-':
+            return Cell.make_num(-val.get_num())
+        if node.op == '!':
+            return Cell.make_num(0 if val.is_true() else 1)
+        raise AwkError(f"unknown unary operator {node.op}", node.lineno)
+
+    def eval_binary(self, node: BinaryOp) -> Cell:
+        op = node.op
+
+        # Short-circuiting and special operators
+        if op == 'in':
+            sub = self.eval_expr(node.left).get_str(self.CONVFMT.get_str())
+            if isinstance(node.right, VarExpr):
+                arr_cell = self.get_var(node.right.name)
+            else:
+                arr_cell = self.eval_expr(node.right)
+            present = arr_cell.is_arr() and sub in arr_cell.array
+            return Cell.make_num(1 if present else 0)
+
+        if op == '||':
+            if self.eval_expr(node.left).is_true():
+                return Cell.make_num(1)
+            return Cell.make_num(1 if self.eval_expr(node.right).is_true() else 0)
+
+        if op == '&&':
+            if not self.eval_expr(node.left).is_true():
+                return Cell.make_num(0)
+            return Cell.make_num(1 if self.eval_expr(node.right).is_true() else 0)
+
+        left = self.eval_expr(node.left)
+        right = self.eval_expr(node.right)
+        conv = self.CONVFMT.get_str()
+
+        if op == 'CONCAT':
+            s1 = left.get_str(conv)
+            s2 = right.get_str(conv)
+            return Cell.make_str(s1 + s2)
+
+        if op == '+':
+            return Cell.make_num(left.get_num() + right.get_num())
+        if op == '-':
+            return Cell.make_num(left.get_num() - right.get_num())
+        if op == '*':
+            return Cell.make_num(left.get_num() * right.get_num())
+        if op == '/':
+            denom = right.get_num()
+            if denom == 0.0:
+                raise AwkError("division by zero", node.lineno)
+            return Cell.make_num(left.get_num() / denom)
+        if op == '%':
+            denom = right.get_num()
+            if denom == 0.0:
+                raise AwkError("division by zero in mod", node.lineno)
+            return Cell.make_num(math.fmod(left.get_num(), denom))
+        if op == '^':
+            base = left.get_num()
+            exp = right.get_num()
+            try:
+                return Cell.make_num(math.pow(base, exp))
+            except Exception:
+                return Cell.make_num(0.0)
+
+        if op in ('~', '!~'):
+            text = left.get_str(conv)
+            if isinstance(node.right, RegexLit):
+                pat = node.right.pat
+            else:
+                pat = right.get_str(conv)
+            try:
+                matched = bool(re.search(translate_posix_regex(pat), text))
+            except Exception:
+                matched = False
+            res = matched if op == '~' else not matched
+            return Cell.make_num(1 if res else 0)
+
+        # Relational Comparisons
+        if op in ('==', '!=', '<', '<=', '>', '>='):
+            # In AWK, numeric comparison is done if and only if BOTH operands have FLAG_NUM
+            both_num = bool((left.flags & FLAG_NUM) and (right.flags & FLAG_NUM))
+
+            if both_num:
+                cmp_res = (left.get_num() - right.get_num())
+                if cmp_res < 0: rel = -1
+                elif cmp_res > 0: rel = 1
+                else: rel = 0
+            else:
+                s1 = left.get_str(conv)
+                s2 = right.get_str(conv)
+                if s1 < s2: rel = -1
+                elif s1 > s2: rel = 1
+                else: rel = 0
+
+            if op == '==': res = (rel == 0)
+            elif op == '!=': res = (rel != 0)
+            elif op == '<': res = (rel < 0)
+            elif op == '<=': res = (rel <= 0)
+            elif op == '>': res = (rel > 0)
+            elif op == '>=': res = (rel >= 0)
+            return Cell.make_num(1 if res else 0)
+
+        raise AwkError(f"unknown binary operator {op}", node.lineno)
+
+    def resolve_lvalue(self, node: ASTNode, lineno=1) -> Cell:
+        if isinstance(node, VarExpr):
+            name = node.name
+            if self.locals_stack and name in self.locals_stack[-1]:
+                return self.locals_stack[-1][name]
+            return self.get_var(name)
+        if isinstance(node, FieldExpr):
+            idx = int(self.eval_expr(node.expr).get_num())
+            return self.get_field(idx, lineno)
+        if isinstance(node, ArrayAccess):
+            sub = self.eval_indices(node.indices)
+            arr_cell = self.get_var(node.arr_name)
+            if not arr_cell.is_arr():
+                arr_cell.flags = FLAG_ARR
+                arr_cell.array = {}
+            if sub not in arr_cell.array:
+                arr_cell.array[sub] = Cell()
+            return arr_cell.array[sub]
+        raise AwkError("syntax error: not an lvalue", lineno)
+
+    def eval_assign(self, node: AssignOp) -> Cell:
+        val = self.eval_expr(node.value)
+        op = node.op
+
+        if op != '=':
+            target_cell = self.resolve_lvalue(node.target, node.lineno)
+            cur_num = target_cell.get_num()
+            rhs_num = val.get_num()
+            if op == '+=': new_num = cur_num + rhs_num
+            elif op == '-=': new_num = cur_num - rhs_num
+            elif op == '*=': new_num = cur_num * rhs_num
+            elif op == '/=':
+                if rhs_num == 0.0: raise AwkError("division by zero", node.lineno)
+                new_num = cur_num / rhs_num
+            elif op == '%=':
+                if rhs_num == 0.0: raise AwkError("division by zero in mod", node.lineno)
+                new_num = math.fmod(cur_num, rhs_num)
+            elif op == '^=':
+                try: new_num = math.pow(cur_num, rhs_num)
+                except Exception: new_num = 0.0
+            val = Cell.make_num(new_num)
+
+        if isinstance(node.target, VarExpr):
+            self.set_var(node.target.name, val, node.lineno)
+        elif isinstance(node.target, FieldExpr):
+            idx = int(self.eval_expr(node.target.expr).get_num())
+            self.set_field(idx, val, node.lineno)
+        elif isinstance(node.target, ArrayAccess):
+            target_cell = self.resolve_lvalue(node.target, node.lineno)
+            target_cell.copy_from(val)
+
+        return val
+
+    def eval_call(self, node: CallExpr) -> Cell:
+        name = node.func_name
+        args = node.args
+
+        # Builtin functions
+        if name in BUILTINS:
+            return BUILTINS[name](self, args, node.lineno)
+
+        # User-defined function
+        if name not in self.funcs:
+            raise AwkError(f"calling undefined function {name}", node.lineno)
+
+        fdef = self.funcs[name]
+        if len(args) > len(fdef.params):
+            sys.stderr.write(f"awk: function {name} called with {len(args)} args, uses only {len(fdef.params)}\n")
+            sys.stderr.write(f" source line number {node.lineno}\n")
+
+        # Evaluate arguments before binding
+        evaluated_args = []
+        for a in args:
+            if isinstance(a, VarExpr) and self.get_var(a.name).is_arr():
+                # Array passed by reference
+                evaluated_args.append(self.get_var(a.name))
+            else:
+                evaluated_args.append(self.eval_expr(a).clone())
+
+        local_scope: dict[str, Cell] = {}
+        for i, param_name in enumerate(fdef.params):
+            if i < len(evaluated_args):
+                local_scope[param_name] = evaluated_args[i]
+            else:
+                local_scope[param_name] = Cell()
+
+        self.locals_stack.append(local_scope)
+        try:
+            self.exec_stmt(fdef.body)
+            ret_val = Cell()
+        except AwkReturn as r:
+            ret_val = r.val
+        finally:
+            self.locals_stack.pop()
+
+        return ret_val
+
+    def eval_getline(self, node: GetlineExpr) -> Cell:
+        redir_type = node.redir_type
+        conv = self.CONVFMT.get_str()
+
+        if redir_type == '<':
+            dest = self.eval_expr(node.redir_dest).get_str(conv)
+            if dest not in self.input_files:
+                try:
+                    self.input_files[dest] = open(dest, 'r', errors='surrogateescape')
+                except Exception:
+                    return Cell.make_num(-1)
+            f = self.input_files[dest]
+            line = f.readline()
+            if not line:
+                return Cell.make_num(0)
+            line = line.rstrip('\r\n')
+            if node.target_var:
+                cell = self.resolve_lvalue(node.target_var, node.lineno)
+                cell.copy_from(Cell.make_input_field(line))
+            else:
+                self.fields[0] = Cell.make_str(line)
+                self.rebuild_fields_from_0()
+            return Cell.make_num(1)
+
+        elif redir_type == '|':
+            if self.safe_mode:
+                raise AwkError("print | is unsafe", node.lineno)
+            cmd = self.eval_expr(node.redir_dest).get_str(conv)
+            if cmd not in self.input_pipes:
+                try:
+                    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, text=True, errors='surrogateescape')
+                    self.input_pipes[cmd] = p
+                except Exception:
+                    return Cell.make_num(-1)
+            p = self.input_pipes[cmd]
+            line = p.stdout.readline()
+            if not line:
+                return Cell.make_num(0)
+            line = line.rstrip('\r\n')
+            if node.target_var:
+                cell = self.resolve_lvalue(node.target_var, node.lineno)
+                cell.copy_from(Cell.make_input_field(line))
+            else:
+                self.fields[0] = Cell.make_str(line)
+                self.rebuild_fields_from_0()
+            return Cell.make_num(1)
+
+        else:
+            # Standalone getline: read from current input stream
+            record = self.read_next_input_record()
+            if record is None:
+                return Cell.make_num(0)
+            self.NR += 1
+            self.FNR += 1
+            if node.target_var:
+                cell = self.resolve_lvalue(node.target_var, node.lineno)
+                cell.copy_from(Cell.make_input_field(record))
+            else:
+                self.fields[0] = Cell.make_str(record)
+                self.rebuild_fields_from_0()
+            return Cell.make_num(1)
+
+    # ---------------------------------------------------------
+    # Statement Execution
+    # ---------------------------------------------------------
+    def exec_stmt(self, node: ASTNode):
+        if node is None:
+            return
+
+        if isinstance(node, Block):
+            for s in node.stmts:
+                self.exec_stmt(s)
+            return
+
+        if isinstance(node, ExprStmt):
+            self.eval_expr(node.expr)
+            return
+
+        if isinstance(node, IfStmt):
+            if self.eval_expr(node.cond).is_true():
+                self.exec_stmt(node.then_branch)
+            elif node.else_branch:
+                self.exec_stmt(node.else_branch)
+            return
+
+        if isinstance(node, WhileStmt):
+            while self.eval_expr(node.cond).is_true():
+                try:
+                    self.exec_stmt(node.body)
+                except AwkBreak:
+                    break
+                except AwkContinue:
+                    continue
+            return
+
+        if isinstance(node, DoWhileStmt):
+            while True:
+                try:
+                    self.exec_stmt(node.body)
+                except AwkBreak:
+                    break
+                except AwkContinue:
+                    pass
+                if not self.eval_expr(node.cond).is_true():
+                    break
+            return
+
+        if isinstance(node, ForStmt):
+            if node.init:
+                self.eval_expr(node.init)
+            while node.cond is None or self.eval_expr(node.cond).is_true():
+                try:
+                    self.exec_stmt(node.body)
+                except AwkBreak:
+                    break
+                except AwkContinue:
+                    pass
+                if node.step:
+                    self.eval_expr(node.step)
+            return
+
+        if isinstance(node, ForInStmt):
+            arr_cell = self.get_var(node.arr_name)
+            if not arr_cell.is_arr():
+                arr_cell.flags = FLAG_ARR
+                arr_cell.array = {}
+            for key in list(arr_cell.array.keys()):
+                self.set_var(node.var_name, Cell.make_str(key), node.lineno)
+                try:
+                    self.exec_stmt(node.body)
+                except AwkBreak:
+                    break
+                except AwkContinue:
+                    continue
+            return
+
+        if isinstance(node, BreakStmt):
+            raise AwkBreak()
+
+        if isinstance(node, ContinueStmt):
+            raise AwkContinue()
+
+        if isinstance(node, NextStmt):
+            if self.in_begin or self.in_end:
+                block_name = "BEGIN" if self.in_begin else "END"
+                raise AwkError(f"illegal break, continue, next or nextfile from {block_name}", node.lineno)
+            raise AwkNext()
+
+        if isinstance(node, NextfileStmt):
+            if self.in_begin or self.in_end:
+                block_name = "BEGIN" if self.in_begin else "END"
+                raise AwkError(f"illegal break, continue, next or nextfile from {block_name}", node.lineno)
+            raise AwkNextfile()
+
+        if isinstance(node, ExitStmt):
+            code = self.exit_code
+            if node.code_expr:
+                code = int(self.eval_expr(node.code_expr).get_num())
+            raise AwkExit(code)
+
+        if isinstance(node, ReturnStmt):
+            val = self.eval_expr(node.expr) if node.expr else Cell()
+            raise AwkReturn(val)
+
+        if isinstance(node, DeleteStmt):
+            arr_cell = self.get_var(node.arr_name)
+            if not arr_cell.is_arr():
+                arr_cell.flags = FLAG_ARR
+                arr_cell.array = {}
+            if node.indices is not None:
+                sub = self.eval_indices(node.indices)
+                arr_cell.array.pop(sub, None)
+            else:
+                arr_cell.array.clear()
+            return
+
+        if isinstance(node, PrintStmt):
+            self.exec_print(node)
+            return
+
+        raise AwkError(f"unknown statement {type(node)}", node.lineno)
+
+    def exec_print(self, node: PrintStmt):
+        conv = self.CONVFMT.get_str()
+        ofmt = self.OFMT.get_str()
+
+        if node.is_printf:
+            if not node.args:
+                raise AwkError("not enough args in printf()", node.lineno)
+            fmt = self.eval_expr(node.args[0]).get_str(conv)
+            args = [self.eval_expr(a) for a in node.args[1:]]
+            output = awk_sprintf(fmt, args, node.lineno)
+        else:
+            if not node.args:
+                output = self.get_field(0).get_str(conv, ofmt) + self.ORS.get_str()
+            else:
+                items = [self.eval_expr(a).get_str(conv, ofmt) for a in node.args]
+                output = self.OFS.get_str().join(items) + self.ORS.get_str()
+
+        # Handle redirection
+        if node.redir_type is None:
+            sys.stdout.write(output)
+            return
+
+        if self.safe_mode:
+            raise AwkError(f"print {node.redir_type} is unsafe", node.lineno)
+
+        dest = self.eval_expr(node.redir_dest).get_str(conv)
+        if node.redir_type in ('>', '>>'):
+            if dest not in self.output_files:
+                mode = 'w' if node.redir_type == '>' else 'a'
+                self.output_files[dest] = open(dest, mode, errors='surrogateescape')
+            self.output_files[dest].write(output)
+        elif node.redir_type == '|':
+            if dest not in self.output_pipes:
+                p = subprocess.Popen(dest, shell=True, stdin=subprocess.PIPE, text=True, errors='surrogateescape')
+                self.output_pipes[dest] = p
+            p = self.output_pipes[dest]
+            p.stdin.write(output)
+
+
+# ---------------------------------------------------------
+
+def get_regex_pat(interp: Interpreter, node: ASTNode) -> str:
+    if isinstance(node, RegexLit):
+        return node.pat
+    return interp.eval_expr(node).get_str()
+
+# Built-in Functions
+# ---------------------------------------------------------
+def make_replacement(repl_template: str, matched_text: str) -> str:
+    res = []
+    i = 0
+    n = len(repl_template)
+    while i < n:
+        c = repl_template[i]
+        if c == '\\' and i + 1 < n:
+            next_c = repl_template[i+1]
+            if next_c == '&':
+                res.append('&')
+                i += 2
+                continue
+            elif next_c == '\\':
+                if i + 2 < n and repl_template[i+2] == '&':
+                    res.append('\\')
+                    res.append(matched_text)
+                    i += 3
+                    continue
+                else:
+                    res.append('\\\\')
+                    i += 2
+                    continue
+            else:
+                res.append('\\')
+                i += 1
+                continue
+        elif c == '&':
+            res.append(matched_text)
+            i += 1
+        else:
+            res.append(c)
+            i += 1
+    return "".join(res)
+
+def b_length(interp: Interpreter, args: list, lineno: int) -> Cell:
+    if not args:
+        return Cell.make_num(len(interp.get_field(0).get_str()))
+    arg = args[0]
+    if isinstance(arg, VarExpr):
+        v = interp.get_var(arg.name)
+        if v.is_arr():
+            return Cell.make_num(len(v.array))
+    cell = interp.eval_expr(arg)
+    if cell.is_arr():
+        return Cell.make_num(len(cell.array))
+    return Cell.make_num(len(cell.get_str()))
+
+def b_substr(interp: Interpreter, args: list, lineno: int) -> Cell:
+    if len(args) < 2:
+        raise AwkError("substr requires at least 2 args", lineno)
+    s = interp.eval_expr(args[0]).get_str()
+    p = int(interp.eval_expr(args[1]).get_num())
+    if p < 1:
+        p = 1
+    if len(args) >= 3:
+        n = int(interp.eval_expr(args[2]).get_num())
+        if n <= 0:
+            return Cell.make_str("")
+        return Cell.make_str(s[p-1 : p-1+n])
+    return Cell.make_str(s[p-1 :])
+
+def b_index(interp: Interpreter, args: list, lineno: int) -> Cell:
+    if len(args) < 2:
+        raise AwkError("index requires 2 args", lineno)
+    s = interp.eval_expr(args[0]).get_str()
+    t = interp.eval_expr(args[1]).get_str()
+    idx = s.find(t)
+    return Cell.make_num(idx + 1 if idx >= 0 else 0)
+
+def b_match(interp: Interpreter, args: list, lineno: int) -> Cell:
+    if len(args) < 2:
+        raise AwkError("match requires 2 args", lineno)
+    s = interp.eval_expr(args[0]).get_str()
+    r = get_regex_pat(interp, args[1])
+    pat = translate_posix_regex(r)
+    try:
+        m = re.search(pat, s)
+    except Exception:
+        m = None
+    if m:
+        interp.RSTART = m.start() + 1
+        interp.RLENGTH = m.end() - m.start()
+        return Cell.make_num(interp.RSTART)
+    else:
+        interp.RSTART = 0
+        interp.RLENGTH = -1
+        return Cell.make_num(0)
+
+def b_split(interp: Interpreter, args: list, lineno: int) -> Cell:
+    if len(args) < 2:
+        raise AwkError("split requires at least 2 args", lineno)
+    s = interp.eval_expr(args[0]).get_str()
+    arr_node = args[1]
+    if isinstance(arr_node, VarExpr):
+        arr_cell = interp.get_var(arr_node.name)
+    else:
+        arr_cell = interp.resolve_lvalue(arr_node, lineno)
+    arr_cell.flags = FLAG_ARR
+    arr_cell.array = {}
+
+    if not s:
+        return Cell.make_num(0)
+
+    if len(args) >= 3:
+        sep = get_regex_pat(interp, args[2])
+    else:
+        sep = interp.FS.get_str()
+
+    if interp.csv_mode and len(args) < 3:
+        reader = csv.reader(io.StringIO(s))
+        try:
+            parts = next(reader)
+        except StopIteration:
+            parts = []
+    else:
+        if sep == " ":
+            stripped = s.strip(' \t\n')
+            parts = re.split(r'[ \t\n]+', stripped) if stripped else []
+        elif len(sep) == 1:
+            parts = s.split(sep)
+        elif len(sep) == 0:
+            parts = list(s)
+        else:
+            pat = translate_posix_regex(sep)
+            parts = re.split(pat, s)
+
+    for i, p in enumerate(parts, 1):
+        arr_cell.array[str(i)] = Cell.make_input_field(p)
+
+    return Cell.make_num(len(parts))
+
+def b_sub_gsub(interp: Interpreter, args: list, lineno: int, is_gsub: bool) -> Cell:
+    if len(args) < 2:
+        raise AwkError("sub/gsub requires at least 2 args", lineno)
+    pat_str = get_regex_pat(interp, args[0])
+    repl_template = interp.eval_expr(args[1]).get_str()
+    
+    target_is_field = False
+    field_idx = 0
+    target_cell = None
+
+    if len(args) >= 3:
+        target_node = args[2]
+        if isinstance(target_node, FieldExpr):
+            target_is_field = True
+            field_idx = int(interp.eval_expr(target_node.expr).get_num())
+            target_cell = interp.get_field(field_idx, lineno)
+        else:
+            target_cell = interp.resolve_lvalue(target_node, lineno)
+    else:
+        target_is_field = True
+        field_idx = 0
+        target_cell = interp.get_field(0, lineno)
+
+    target_str = target_cell.get_str()
+    regex = re.compile(translate_posix_regex(pat_str))
+
+    count = 0
+    new_parts = []
+    last_end = 0
+
+    if is_gsub:
+        for m in regex.finditer(target_str):
+            new_parts.append(target_str[last_end:m.start()])
+            repl = make_replacement(repl_template, m.group(0))
+            new_parts.append(repl)
+            last_end = m.end()
+            count += 1
+            if m.start() == m.end():
+                if last_end < len(target_str):
+                    new_parts.append(target_str[last_end])
+                    last_end += 1
+        new_parts.append(target_str[last_end:])
+        new_str = "".join(new_parts)
+    else:
+        m = regex.search(target_str)
+        if m:
+            count = 1
+            repl = make_replacement(repl_template, m.group(0))
+            new_str = target_str[:m.start()] + repl + target_str[m.end():]
+        else:
+            new_str = target_str
+
+    if count > 0:
+        target_cell.copy_from(Cell.make_str(new_str))
+        if target_is_field:
+            if field_idx == 0:
+                interp.rebuild_fields_from_0()
+            else:
+                interp.rebuild_0_from_fields()
+
+    return Cell.make_num(count)
+
+def b_sub(interp: Interpreter, args: list, lineno: int) -> Cell:
+    return b_sub_gsub(interp, args, lineno, is_gsub=False)
+
+def b_gsub(interp: Interpreter, args: list, lineno: int) -> Cell:
+    return b_sub_gsub(interp, args, lineno, is_gsub=True)
+
+def b_sprintf(interp: Interpreter, args: list, lineno: int) -> Cell:
+    if not args:
+        raise AwkError("not enough args in printf()", lineno)
+    fmt = interp.eval_expr(args[0]).get_str()
+    evaluated_args = [interp.eval_expr(a) for a in args[1:]]
+    return Cell.make_str(awk_sprintf(fmt, evaluated_args, lineno))
+
+def b_tolower(interp: Interpreter, args: list, lineno: int) -> Cell:
+    s = interp.eval_expr(args[0]).get_str() if args else ""
+    return Cell.make_str(s.lower())
+
+def b_toupper(interp: Interpreter, args: list, lineno: int) -> Cell:
+    s = interp.eval_expr(args[0]).get_str() if args else ""
+    return Cell.make_str(s.upper())
+
+def b_int(interp: Interpreter, args: list, lineno: int) -> Cell:
+    val = interp.eval_expr(args[0]).get_num() if args else 0.0
+    return Cell.make_num(math.trunc(val))
+
+def b_sqrt(interp: Interpreter, args: list, lineno: int) -> Cell:
+    val = interp.eval_expr(args[0]).get_num() if args else 0.0
+    if val < 0:
+        sys.stderr.write(f"awk: sqrt argument out of domain\n source line number {lineno}\n")
+        return Cell.make_num(1.0)
+    return Cell.make_num(math.sqrt(val))
+
+def b_exp(interp: Interpreter, args: list, lineno: int) -> Cell:
+    val = interp.eval_expr(args[0]).get_num() if args else 0.0
+    try:
+        return Cell.make_num(math.exp(val))
+    except Exception:
+        return Cell.make_num(0.0)
+
+def b_log(interp: Interpreter, args: list, lineno: int) -> Cell:
+    val = interp.eval_expr(args[0]).get_num() if args else 0.0
+    if val < 0:
+        sys.stderr.write(f"awk: log argument out of domain\n source line number {lineno}\n")
+        return Cell.make_num(1.0)
+    if val == 0:
+        sys.stderr.write(f"awk: log result out of range\n source line number {lineno}\n")
+        return Cell.make_num(1.0)
+    return Cell.make_num(math.log(val))
+
+def b_sin(interp: Interpreter, args: list, lineno: int) -> Cell:
+    val = interp.eval_expr(args[0]).get_num() if args else 0.0
+    return Cell.make_num(math.sin(val))
+
+def b_cos(interp: Interpreter, args: list, lineno: int) -> Cell:
+    val = interp.eval_expr(args[0]).get_num() if args else 0.0
+    return Cell.make_num(math.cos(val))
+
+def b_atan2(interp: Interpreter, args: list, lineno: int) -> Cell:
+    y = interp.eval_expr(args[0]).get_num() if len(args) > 0 else 0.0
+    x = interp.eval_expr(args[1]).get_num() if len(args) > 1 else 0.0
+    return Cell.make_num(math.atan2(y, x))
+
+def b_rand(interp: Interpreter, args: list, lineno: int) -> Cell:
+    import random
+    return Cell.make_num(random.random())
+
+def b_srand(interp: Interpreter, args: list, lineno: int) -> Cell:
+    import random, time
+    seed = int(interp.eval_expr(args[0]).get_num()) if args else int(time.time())
+    random.seed(seed)
+    return Cell.make_num(1)
+
+def b_system(interp: Interpreter, args: list, lineno: int) -> Cell:
+    if interp.safe_mode:
+        raise AwkError("system is unsafe", lineno)
+    cmd = interp.eval_expr(args[0]).get_str() if args else ""
+    interp.flush_all_output()
+    p = subprocess.run(cmd, shell=True)
+    return Cell.make_num(p.returncode)
+
+def b_close(interp: Interpreter, args: list, lineno: int) -> Cell:
+    target = interp.eval_expr(args[0]).get_str() if args else ""
+    closed = False
+    if target in interp.output_files:
+        try: interp.output_files[target].close()
+        except Exception: pass
+        del interp.output_files[target]
+        closed = True
+    if target in interp.output_pipes:
+        p = interp.output_pipes[target]
+        try:
+            p.stdin.close()
+            p.wait()
+        except Exception: pass
+        del interp.output_pipes[target]
+        closed = True
+    if target in interp.input_files:
+        try: interp.input_files[target].close()
+        except Exception: pass
+        del interp.input_files[target]
+        closed = True
+    if target in interp.input_pipes:
+        p = interp.input_pipes[target]
+        try:
+            p.stdout.close()
+            p.wait()
+        except Exception: pass
+        del interp.input_pipes[target]
+        closed = True
+    return Cell.make_num(0 if closed else -1)
+
+def b_fflush(interp: Interpreter, args: list, lineno: int) -> Cell:
+    target = interp.eval_expr(args[0]).get_str() if args else ""
+    if not target:
+        interp.flush_all_output()
+        return Cell.make_num(0)
+    if target in interp.output_files:
+        interp.output_files[target].flush()
+        return Cell.make_num(0)
+    if target in interp.output_pipes:
+        interp.output_pipes[target].stdin.flush()
+        return Cell.make_num(0)
+    return Cell.make_num(-1)
+
+BUILTINS = {
+    'length': b_length, 'substr': b_substr, 'index': b_index,
+    'match': b_match, 'split': b_split, 'sub': b_sub, 'gsub': b_gsub,
+    'sprintf': b_sprintf, 'tolower': b_tolower, 'toupper': b_toupper,
+    'int': b_int, 'sqrt': b_sqrt, 'exp': b_exp, 'log': b_log,
+    'sin': b_sin, 'cos': b_cos, 'atan2': b_atan2,
+    'rand': b_rand, 'srand': b_srand,
+    'system': b_system, 'close': b_close, 'fflush': b_fflush
+}
+
+# ---------------------------------------------------------
+# Stream I/O & Main Loop Execution
+# ---------------------------------------------------------
+class InputStream:
+    def __init__(self, filename: str, stream: io.TextIOBase):
+        self.filename = filename
+        self.stream = stream
+        self.buffer = ""
+        self.eof = False
+
+    def close(self):
+        if self.stream and self.stream != sys.stdin:
+            try: self.stream.close()
+            except Exception: pass
+
+def read_record_from_stream(stream_obj: InputStream, rs: str, csv_mode: bool) -> str:
+    if stream_obj.eof and not stream_obj.buffer:
+        return None
+
+    if csv_mode:
+        full_text = []
+        quote_count = 0
+        while True:
+            line = stream_obj.stream.readline()
+            if not line:
+                stream_obj.eof = True
+                break
+            full_text.append(line)
+            quote_count += line.count('"')
+            if quote_count % 2 == 0:
+                break
+        if not full_text:
+            return None
+        joined = "".join(full_text)
+        if joined.endswith('\r\n'): raw = joined[:-2]
+        elif joined.endswith('\n') or joined.endswith('\r'): raw = joined[:-1]
+        else: raw = joined
+        return raw
+
+    if rs == "":
+        # Paragraph mode: leading newlines ignored, separated by \n\n+
+        while True:
+            if '\n\n' in stream_obj.buffer:
+                break
+            chunk = stream_obj.stream.read(4096)
+            if not chunk:
+                stream_obj.eof = True
+                break
+            stream_obj.buffer += chunk
+
+        # Skip leading newlines
+        stream_obj.buffer = stream_obj.buffer.lstrip('\n')
+        if not stream_obj.buffer:
+            return None
+
+        # Find next \n\n+
+        m = re.search(r'\n{2,}', stream_obj.buffer)
+        if m:
+            record = stream_obj.buffer[:m.start()]
+            stream_obj.buffer = stream_obj.buffer[m.end():]
+        else:
+            record = stream_obj.buffer
+            stream_obj.buffer = ""
+        return record.rstrip('\n')
+
+    # Standard RS (single character or string)
+    while True:
+        pos = stream_obj.buffer.find(rs)
+        if pos >= 0:
+            record = stream_obj.buffer[:pos]
+            stream_obj.buffer = stream_obj.buffer[pos + len(rs):]
+            return record
+        chunk = stream_obj.stream.read(4096)
+        if not chunk:
+            stream_obj.eof = True
+            if stream_obj.buffer:
+                record = stream_obj.buffer
+                stream_obj.buffer = ""
+                # Strip trailing RS if at end
+                if record.endswith(rs):
+                    record = record[:-len(rs)]
+                return record
+            return None
+        stream_obj.buffer += chunk
+
+Interpreter.current_stream = None
+
+def interp_read_next_input_record(self: Interpreter) -> str:
+    if self.current_stream is None:
+        return None
+    rs = self.RS.get_str()
+    return read_record_from_stream(self.current_stream, rs, self.csv_mode)
+
+Interpreter.read_next_input_record = interp_read_next_input_record
+
+def interp_flush_all_output(self: Interpreter):
+    sys.stdout.flush()
+    sys.stderr.flush()
+    for f in self.output_files.values():
+        try: f.flush()
+        except Exception: pass
+    for p in self.output_pipes.values():
+        try: p.stdin.flush()
+        except Exception: pass
+
+Interpreter.flush_all_output = interp_flush_all_output
+
+def interp_close_all_streams(self: Interpreter):
+    self.flush_all_output()
+    for f in list(self.output_files.values()):
+        try: f.close()
+        except Exception: pass
+    self.output_files.clear()
+    for p in list(self.output_pipes.values()):
+        try:
+            p.stdin.close()
+            p.wait()
+        except Exception: pass
+    self.output_pipes.clear()
+    for f in list(self.input_files.values()):
+        try: f.close()
+        except Exception: pass
+    self.input_files.clear()
+    for p in list(self.input_pipes.values()):
+        try:
+            p.stdout.close()
+            p.wait()
+        except Exception: pass
+    self.input_pipes.clear()
+
+Interpreter.close_all_streams = interp_close_all_streams
+
+def interp_run(self: Interpreter, files_and_assigns: list[str]):
+    # Check if there are any main (non-BEGIN, non-END) rules
+    has_main_rules = any(r.pattern not in ('BEGIN', 'END') for r in self.program.rules)
+
+    # 1. Run BEGIN blocks
+    self.in_begin = True
+    try:
+        for rule in self.program.rules:
+            if rule.pattern == 'BEGIN':
+                if rule.action:
+                    self.exec_stmt(rule.action)
+    except AwkExit as e:
+        self.exit_code = e.code
+        # Jump directly to END blocks
+        self.run_end_blocks()
+        return self.exit_code
+    finally:
+        self.in_begin = False
+
+    # If no main rules and no files, we can just run END
+    if not has_main_rules:
+        self.run_end_blocks()
+        return self.exit_code
+
+    # 2. Main processing loop over ARGV
+    # If no files/assigns, default to stdin
+    target_items = files_and_assigns if files_and_assigns else ["-"]
+
+    try:
+        for item in target_items:
+            # Check for variable assignment: var=val
+            eq_idx = item.find('=')
+            if eq_idx > 0 and item[:eq_idx].isidentifier():
+                var_name = item[:eq_idx]
+                val_str = item[eq_idx+1:]
+                self.set_var(var_name, Cell.make_input_field(val_str))
+                continue
+
+            # Open file
+            fname = item
+            if fname == "-":
+                stream = sys.stdin
+                self.FILENAME = Cell.make_str(fname if files_and_assigns else "")
+            else:
+                self.FILENAME = Cell.make_str(fname)
+                try:
+                    stream = open(fname, 'r', errors='surrogateescape')
+                except Exception:
+                    raise AwkError(f"can't open file {fname}", 1)
+
+            self.FNR = 0
+            stream_obj = InputStream(fname, stream)
+            self.current_stream = stream_obj
+
+            try:
+                while True:
+                    record = self.read_next_input_record()
+                    if record is None:
+                        break
+                    self.NR += 1
+                    self.FNR += 1
+
+                    self.fields[0] = Cell.make_str(record)
+                    self.rebuild_fields_from_0()
+
+                    # Execute rules
+                    try:
+                        for rule in self.program.rules:
+                            if rule.pattern in ('BEGIN', 'END'):
+                                continue
+                            
+                            matches = False
+                            if rule.pattern is None:
+                                matches = True
+                            elif isinstance(rule.pattern, RangePattern):
+                                if not rule.pattern.active:
+                                    if self.eval_expr(rule.pattern.start_expr).is_true():
+                                        rule.pattern.active = True
+                                        matches = True
+                                        if self.eval_expr(rule.pattern.end_expr).is_true():
+                                            rule.pattern.active = False
+                                else:
+                                    matches = True
+                                    if self.eval_expr(rule.pattern.end_expr).is_true():
+                                        rule.pattern.active = False
+                            else:
+                                matches = self.eval_expr(rule.pattern).is_true()
+
+                            if matches:
+                                if rule.action:
+                                    self.exec_stmt(rule.action)
+                                else:
+                                    # Default action: print $0
+                                    sys.stdout.write(self.get_field(0).get_str(self.CONVFMT.get_str(), self.OFMT.get_str()) + self.ORS.get_str())
+                    except AwkNext:
+                        continue
+                    except AwkNextfile:
+                        break
+            finally:
+                stream_obj.close()
+                self.current_stream = None
+
+    except AwkExit as e:
+        self.exit_code = e.code
+    finally:
+        self.run_end_blocks()
+
+    return self.exit_code
+
+Interpreter.run = interp_run
+
+def interp_run_end_blocks(self: Interpreter):
+    self.in_end = True
+    try:
+        for rule in self.program.rules:
+            if rule.pattern == 'END':
+                if rule.action:
+                    self.exec_stmt(rule.action)
+    except AwkExit as e:
+        self.exit_code = e.code
+    finally:
+        self.in_end = False
+        self.close_all_streams()
+
+Interpreter.run_end_blocks = interp_run_end_blocks
+
+# ---------------------------------------------------------
+# CLI Argument Processing & Entry Point
+# ---------------------------------------------------------
+def main():
+    args = sys.argv[1:]
+
+    if not args:
+        progname = sys.argv[0]
+        sys.stderr.write(f"usage: {progname} [-F fs | --csv] [-v var=value] [-f progfile | 'prog'] [file ...]\n")
+        sys.exit(1)
+
+    prog_sources = []
+    v_assignments = []
+    fs_val = None
+    csv_mode = False
+    safe_mode = False
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+
+        if arg == '--':
+            i += 1
+            break
+
+        if arg in ('--version', '-version'):
+            print("awk version 20231127")
+            sys.exit(0)
+
+        if arg == '--csv':
+            csv_mode = True
+            i += 1
+            continue
+
+        if arg == '-safe':
+            safe_mode = True
+            i += 1
+            continue
+
+        if arg == '-F':
+            if i + 1 >= len(args):
+                sys.stderr.write("awk: no field separator\n")
+                sys.exit(2)
+            fs_val = args[i+1]
+            i += 2
+            continue
+        elif arg.startswith('-F'):
+            fs_val = arg[2:]
+            i += 1
+            continue
+
+        if arg == '-v':
+            if i + 1 >= len(args):
+                sys.stderr.write("awk: no variable name\n")
+                sys.exit(2)
+            v_assignments.append(args[i+1])
+            i += 2
+            continue
+        elif arg.startswith('-v'):
+            v_assignments.append(arg[2:])
+            i += 1
+            continue
+
+        if arg == '-f':
+            if i + 1 >= len(args):
+                sys.stderr.write("awk: no program filename\n")
+                sys.exit(2)
+            fname = args[i+1]
+            try:
+                if fname == '-':
+                    prog_sources.append(sys.stdin.read())
+                else:
+                    with open(fname, 'r', errors='surrogateescape') as f:
+                        prog_sources.append(f.read())
+            except Exception:
+                sys.stderr.write(f"awk: can't open file {fname}\n source line number 1 source file {fname}\n")
+                sys.exit(2)
+            i += 2
+            continue
+        elif arg.startswith('-f'):
+            fname = arg[2:]
+            try:
+                if fname == '-':
+                    prog_sources.append(sys.stdin.read())
+                else:
+                    with open(fname, 'r', errors='surrogateescape') as f:
+                        prog_sources.append(f.read())
+            except Exception:
+                sys.stderr.write(f"awk: can't open file {fname}\n source line number 1 source file {fname}\n")
+                sys.exit(2)
+            i += 1
+            continue
+
+        if arg.startswith('-') and len(arg) > 1:
+            sys.stderr.write(f"awk: unknown option {arg} ignored\n")
+            i += 1
+            continue
+
+        # Non-option argument: if no -f, first is program
+        break
+
+    if not prog_sources:
+        if i >= len(args):
+            sys.stderr.write("awk: no program given\n")
+            sys.exit(2)
+        prog_sources.append(args[i])
+        i += 1
+
+    file_args = args[i:]
+    full_prog = "\n".join(prog_sources)
+
+    # Empty program
+    if not full_prog.strip():
+        sys.exit(0)
+
+    # Tokenize & Parse
+    try:
+        tokens = tokenize(full_prog)
+        parser = Parser(tokens)
+        program = parser.parse_program()
+    except AwkError as e:
+        sys.stderr.write(f"awk: {e.msg}\n")
+        sys.exit(2)
+    except Exception as e:
+        sys.stderr.write(f"awk: syntax error\n")
+        sys.exit(2)
+
+    interp = Interpreter(program, csv_mode=csv_mode, safe_mode=safe_mode)
+
+    if fs_val is not None:
+        interp.FS = Cell.make_str(fs_val)
+
+    # Process -v assignments
+    for assign in v_assignments:
+        eq = assign.find('=')
+        if eq <= 0 or not assign[:eq].isidentifier():
+            sys.stderr.write(f"awk: invalid -v option argument: {assign}\n")
+            sys.exit(2)
+        var_name = assign[:eq]
+        raw_val = assign[eq+1:]
+        val = unescape_v_arg(raw_val)
+        interp.set_var(var_name, Cell.make_input_field(val))
+
+    # Set ARGC and ARGV
+    interp.ARGC = len(file_args) + 1
+    interp.ARGV.array['0'] = Cell.make_str("awk")
+    for idx, f in enumerate(file_args, 1):
+        interp.ARGV.array[str(idx)] = Cell.make_str(f)
+
+    try:
+        rc = interp.run(file_args)
+        sys.exit(rc)
+    except AwkError as e:
+        sys.stderr.write(f"awk: {e.msg}\n source line number {e.lineno}\n")
+        sys.exit(2)
+    except Exception as e:
+        sys.stderr.write(f"awk: {e}\n")
+        sys.exit(2)
+
+if __name__ == '__main__':
+    main()
