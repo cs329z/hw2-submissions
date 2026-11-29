@@ -1,0 +1,5225 @@
+This is mini-swe-agent version 2.4.6.
+Check the v2 migration guide at https://klieret.short.gy/mini-v2-migration
+Loading global config from '/root/.config/mini-swe-agent/.env'
+Warning: Input is not a terminal (fd=0).
+Building agent config from specs: 
+['/root/.local/share/uv/tools/mini-swe-agent/lib/python3.12/site-packages/minisw
+eagent/config/mini.yaml']
+
+System:
+You are a helpful assistant that can interact with a computer.
+
+User:
+Please solve this issue: Implement a small spreadsheet engine in 
+`/app/sheet.py`, using only the Python standard library.
+
+It is run as `python /app/sheet.py INPUT.json OUTPUT.json`. `INPUT.json` holds 
+what a user typed into the cells of one sheet; your program must write the 
+computed value of every one of those cells to `OUTPUT.json`. Example sheets with
+their expected outputs are in `/app/examples/` (`*.input.json` and 
+`*.expected.json`). Your program will be run on many other sheets, and must 
+follow every rule below exactly. Each sheet must be finished within 10 seconds.
+
+## 1. Input and output
+
+- Input: `{"cells": {"A1": "5", "B1": "=A1*2", "C1": "hello"}}`. Every value is 
+the raw text the user typed into that cell.
+- Cells are named by a column letter `A`-`Z` and a row number `1`-`99` (`A1` ...
+`Z99`). Input cell names are upper case. Cells that are not in the input are 
+**empty**.
+- Output: a JSON object with exactly one entry per input cell, e.g. `{"A1": 5, 
+"B1": 10, "C1": "hello"}`:
+  - a number is written as a JSON number, text as a JSON string, a boolean as 
+`true` / `false`;
+  - an error is written as an object `{"error": "#DIV/0!"}` (see section 7).
+- All numbers are 64-bit floating-point numbers (like Python's `float`). Inside 
+formulas, numbers are compared exactly (`=999999999999999<1e15` is `TRUE`). Only
+when your output is checked are numbers accepted within a relative tolerance of 
+1e-9 (absolute 1e-9 near zero).
+
+## 2. Non-formula cells
+
+| Typed text | Value |
+|---|---|
+| a number such as `5`, `-3.5`, `+2`, `.5`, `1e3`, `1.5E-2` (surrounding spaces 
+are ignored) | that number |
+| `TRUE` or `FALSE` in any letter case (surrounding spaces ignored) | that 
+boolean |
+| starts with an apostrophe, e.g. `'123` | the text after the apostrophe (`123`)
+|
+| starts with `=` | a formula (section 3) |
+| anything else, e.g. `hello` or `12abc` | that text, unchanged |
+
+"A number" here and everywhere below means text matching: optional sign, digits 
+with an optional decimal point (or a decimal point followed by digits), and an 
+optional exponent (`e` or `E`, optional sign, digits). Nothing else (no `inf`, 
+`nan`, hex, or thousands separators).
+
+## 3. Formulas
+
+A formula is the text after the `=`. Spaces outside string literals are ignored.
+
+- Literals: numbers (`3`, `2.5`, `.5`, `1e-3`), strings in double quotes 
+(`"a""b"` is the text `a"b`), `TRUE` and `FALSE` (any case).
+- A reference `B7` is the value of that cell (letters and row in any case: `b7` 
+= `B7`). A `$` may stand before the column and/or the row (`$B$7`, `B$7`, 
+`$B7`); it does not change the value. A `$` anywhere else (e.g. `=$A`, `=A$$1`, 
+`=$5`) does not follow the grammar (`#PARSE!`). A reference to a non-existent 
+cell (`AA1`, `A100`, `A0`) gives `#REF!`.
+- A range `A1:B3` is the rectangle between two corners (in any order). A range 
+with a corner outside `A1`-`Z99` (e.g. `Y1:AA2`) gives `#REF!`, wherever it 
+appears. Ranges are only allowed as function arguments; anywhere else (`=A1:B2`,
+`=A1:B2+1`) they give `#VALUE!`. The cells of a range are taken **row by row**: 
+`A1:B2` is `A1, B1, A2, B2`.
+- A function call `NAME(arg, arg, ...)` (name in any case, see section 6). A 
+word that is not a function call, a reference, `TRUE` or `FALSE` (e.g. `=foo`) 
+gives `#NAME?`.
+- Operators, from **lowest** to **highest** precedence:
+  1. comparison: `=  <>  <  <=  >  >=`
+  2. text concatenation: `&`
+  3. `+  -`
+  4. `*  /`
+  5. power: `^`
+  6. unary minus and unary plus: `-x`, `+x`
+- All binary operators are **left-associative** (so `=2^3^2` is `(2^3)^2 = 64`, 
+and `=1<2<3` is `(1<2)<3`).
+- Unary minus binds **tighter** than `^` (so `=-2^2` is `(-2)^2 = 4`, while 
+`=2^-1` is `0.5`).
+- Parentheses work as usual.
+- A formula that does not follow this grammar (e.g. `=`, `=1+`, `=(1`, 
+`=SUM(1,,2)`, `=1 2`) gives `#PARSE!`.
+- A formula whose result is an empty cell (e.g. `=Z99` when Z99 is empty) has 
+the value `0`: it is written as `0`, and other formulas that use it see the 
+number `0` (not an empty cell; e.g. `COUNT` counts it).
+
+## 4. Converting values
+
+| Needed | From an empty cell | From a number | From text | From a boolean |
+|---|---|---|---|---|
+| a number (arithmetic, unary minus) | 0 | itself | the number if the text is a 
+number (section 2), otherwise `#VALUE!` | `TRUE` = 1, `FALSE` = 0 |
+| text (`&`, `LEN`, `CONCAT`) | `""` | integers without a decimal point (`3`, 
+`-12`) if their absolute value is below 1e15, otherwise Python's `repr` (`0.5`, 
+`0.1`, `1e+20`) | itself | `"TRUE"` / `"FALSE"` |
+| a boolean (`IF`, `NOT`, direct `AND` / `OR` arguments) | `FALSE` | non-zero = 
+`TRUE` | `#VALUE!` | itself |
+
+## 5. Comparisons
+
+- An empty cell compared with a number counts as `0`, with text as `""`, with a 
+boolean as `FALSE`; two empty cells are equal.
+- Values of different types are ordered **numbers < text < booleans** (so 
+`=1<"a"` and `="z"<FALSE` are `TRUE`, and `=1="1"` is `FALSE`).
+- Text is compared **case-insensitively** (`="a"="A"` is `TRUE`, `="b">"A"` is 
+`TRUE`), otherwise character by character.
+- Booleans: `FALSE < TRUE`.
+
+## 6. Functions
+
+In these rules, an argument that is a range **or a single cell reference** (like
+`A1`), possibly inside parentheses (`(A1)`, `((A1:B2))`), is a *reference 
+argument*; its cells are *referenced values*. Every other argument (a literal or
+a computed expression such as `A1+0`) is a *direct argument*.
+
+| Function | Rule |
+|---|---|
+| `SUM`, `AVERAGE`, `MIN`, `MAX` (at least 1 argument) | Use numbers only. 
+Referenced values that are text, booleans or empty are **ignored**. Direct 
+arguments are **converted** to numbers (section 4), so `=SUM("3", TRUE)` is 4 
+and `=SUM("x")` is `#VALUE!`. `AVERAGE` with no numbers gives `#DIV/0!`; `MIN` /
+`MAX` with no numbers give `0`. |
+| `COUNT` (at least 1) | The number of values that are numbers (referenced or 
+direct). Errors are not passed on, just not counted. |
+| `COUNTA` (at least 1) | The number of values that are not empty (errors are 
+counted, not passed on). |
+| `IF(cond, a)` or `IF(cond, a, b)` | `cond` converted to a boolean. Only the 
+chosen branch is evaluated (so `=IF(TRUE, 1, 1/0)` is 1). If `cond` is false and
+there is no `b`, the result is `FALSE`. |
+| `AND`, `OR` (at least 1) | Referenced booleans are used, referenced numbers 
+are converted (non-zero = `TRUE`), referenced text and empty cells are ignored. 
+Direct arguments are converted to booleans (section 4). If no value is left, the
+result is `#VALUE!`. |
+| `NOT(x)` | `x` converted to a boolean, negated. |
+| `ROUND(x, n)` | `x` and `n` converted to numbers; `n` is truncated toward zero
+to an integer; it may be negative (`ROUND(1234, -2)` is 1200) and any size 
+(`ROUND(0.5, 400)` is 0.5, `ROUND(123, -400)` is 0). Rounds **halves away from 
+zero** (`ROUND(2.5, 0)` is 3, `ROUND(-2.5, 0)` is -3), working on the shortest 
+decimal form of `x` (Python's `repr`), so `ROUND(1.005, 2)` is 1.01. |
+| `ABS(x)` | `x` converted to a number, absolute value. |
+| `LEN(x)` | the number of characters of `x` converted to text. |
+| `CONCAT(...)` (at least 1) | all values (referenced and direct, in order) 
+converted to text and joined. |
+| `IFERROR(x, y)` | the value of `x`, or the value of `y` if `x` is an error. |
+| `COUNTIF(area, criterion)` | the number of cells in `area` that match 
+`criterion` (see *Criteria* below). |
+| `SUMIF(area, criterion)` or `SUMIF(area, criterion, sum_area)` | the sum of 
+the numbers in `sum_area` (default: `area`) at the positions where `area` 
+matches. Non-numbers there are ignored; an error there is passed on. |
+| `AVERAGEIF(area, criterion)` or `AVERAGEIF(area, criterion, avg_area)` | like 
+`SUMIF`, but the average; `#DIV/0!` if no number is picked. |
+| `VLOOKUP(key, table, col)` or `VLOOKUP(key, table, col, approx)` | looks up 
+`key` in the first column of `table` and returns the value in column `col` (1 = 
+first column) of the found row (an empty cell there gives `0`). `approx` is 
+converted to a boolean and **defaults to `TRUE`**. Exact (`approx` false): the 
+first row from the top whose first-column value equals `key`. Approximate 
+(`approx` true): among the rows whose first-column value is ≤ `key`, the one 
+with the largest first-column value (if several rows have that value, the one 
+furthest down). Only first-column values of the same type as `key` (number, 
+text, boolean) take part; comparisons follow section 5. No row found: `#N/A`. |
+| `LEFT(text)`, `LEFT(text, k)`, `RIGHT(text)`, `RIGHT(text, k)` | the first / 
+last `k` characters (default 1; `k` converted to a number and truncated toward 
+zero; more than the length gives the whole text; negative `k` gives `#VALUE!`). 
+|
+| `MID(text, start, k)` | `k` characters starting at position `start` (1 = first
+character); `start` and `k` truncated toward zero; `start` < 1 or `k` < 0 gives 
+`#VALUE!`; past the end gives fewer characters (or `""`). |
+| `UPPER(text)`, `LOWER(text)` | upper / lower case. |
+| `TRIM(text)` | removes spaces at the start and end, and replaces every run of 
+several spaces inside by a single space (only the space character counts). |
+| `SUBSTITUTE(text, old, new)` or `SUBSTITUTE(text, old, new, k)` | replaces 
+every occurrence of `old` by `new`, or only the `k`-th occurrence. Occurrences 
+are found from the left without overlapping (each search continues after the end
+of the previous occurrence, so `"aaaa"` contains `"aa"` twice). Matching is 
+**case-sensitive**. If `old` is `""`, or there is no `k`-th occurrence, the text
+is unchanged. `k` < 1 gives `#VALUE!`. |
+
+All arguments of `LEFT`, `RIGHT`, `MID`, `UPPER`, `LOWER`, `TRIM` and 
+`SUBSTITUTE` are single values: text arguments are converted to text and number 
+arguments to numbers (section 4), left to right.
+
+For `COUNTIF`, `SUMIF` and `AVERAGEIF`, `area`, `sum_area` and `avg_area` must 
+be reference arguments (otherwise `#VALUE!`), and `sum_area` / `avg_area` must 
+have the same number of rows and columns as `area` (otherwise `#VALUE!`); cells 
+are paired row by row. For `VLOOKUP`, `table` must be a range (otherwise 
+`#VALUE!`); `col` < 1 gives `#VALUE!`, `col` larger than the number of columns 
+of `table` gives `#REF!`. An empty `key` counts as `0`.
+
+### Criteria
+
+A criterion is a single value (an error in it is passed on). A number criterion 
+`5` means `"=5"`, a boolean criterion `TRUE` means `"=TRUE"`, an empty cell 
+means `""`. A text criterion starts with an optional operator (`<=`, `>=`, `<>`,
+`<`, `>`, `=`; the longest one that fits; none means `=`), followed by the 
+*operand* (the rest of the text). A cell holding an error never matches. Then:
+
+- **Empty operand** (`""` or `"="`): matches empty cells and cells whose value 
+is the text `""`. `"<>"` matches every other cell.
+- **Operand is a number** (section 2, e.g. `">=5"`, `"=1e2"`, `"< 3"`; a number 
+too large for a float, e.g. `">1e400"`, makes the whole function `#NUM!`): a 
+cell takes part if its value is a number or text that is a number. With `=`, it 
+matches if equal; with `<`, `<=`, `>`, `>=`, if the comparison holds. Booleans 
+and other text never match these.
+- **Operand is `TRUE` or `FALSE`** (any case): with `=`, matches booleans with 
+that value; `<`, `<=`, `>`, `>=` match nothing.
+- **Any other operand** (text): with `=`, matches text cells equal to the 
+operand **ignoring case**, where `*` in the operand stands for any text (also 
+none), `?` for exactly one character, and `~` makes the next character literal 
+(`~*`, `~?`, `~~`). With `<`, `<=`, `>`, `>=`: matches text cells by 
+case-insensitive comparison with the operand (no wildcards).
+- **`<>` (with any operand)**: matches exactly the cells (without errors) that 
+`=` with the same operand does **not** match, including empty cells, text, 
+numbers and booleans.
+
+Calling a function with the wrong number of arguments gives `#VALUE!` (before 
+any argument is evaluated). An unknown function name gives `#NAME?` (its 
+arguments are not evaluated). Checks that a function makes on its arguments 
+after they are handled (for example `k` < 0 in `LEFT`, `start` < 1 in `MID`, 
+`col` < 1 in `VLOOKUP`, mismatched area sizes in `SUMIF`) come only after 
+**all** of its arguments have been handled by the propagation rule of section 7.
+
+## 7. Errors
+
+| Error | When |
+|---|---|
+| `#DIV/0!` | division by zero (also by an empty cell); `AVERAGE` with no 
+numbers |
+| `#VALUE!` | a conversion that fails (sections 4 and 6), a wrong number of 
+function arguments, a range outside a function argument |
+| `#REF!` | a reference to a non-existent cell |
+| `#NAME?` | an unknown function or word |
+| `#NUM!` | `0` raised to a negative power; a negative number raised to a 
+non-integer power; any operation or function whose result would be infinite (too
+large for a 64-bit float, e.g. `=10^400`, `=1e308*10`, `=SUM(1e308,1e308)`); a 
+number that is itself too large (`1e400`, typed or in a formula, or text 
+converted to a number) |
+| `#PARSE!` | a formula that does not follow the grammar of section 3 |
+| `#N/A` | `VLOOKUP` found no row |
+| `#CYCLE!` | a cell that is part of a circular reference |
+
+- **Propagation.** If a value that an operator or function needs is an error, 
+the result is that error, unless a rule above says otherwise (`COUNT`, `COUNTA`,
+`IFERROR`, and the branch of `IF` that is not chosen). Operands and arguments 
+are handled **left to right** (cells of a range row by row), and the **first 
+problem wins**: either an error value, or a failed conversion (which counts as 
+`#VALUE!` at that position). For example, `=1/0+"x"` is `#DIV/0!` and `="x"+1/0`
+is `#VALUE!`.
+- **Circular references.** Build a graph with an edge from every formula cell to
+every cell it references, counting **all** references in its formula (in every 
+branch of every `IF`, and every cell of every range), but not references to 
+non-existent cells. Every cell on a cycle of this graph (including a cell that 
+references itself) is `#CYCLE!`. A cell that is not on a cycle but uses a 
+`#CYCLE!` cell gets the error by normal propagation (so `IFERROR` can catch it).
+- A cell whose formula gives an error shows that error; cells that use it get it
+by propagation.
+
+
+You can execute bash commands and edit files to implement the necessary changes.
+
+## Recommended Workflow
+
+This workflow should be done step-by-step so that you can iterate on your 
+changes and any possible problems.
+
+1. Analyze the codebase by finding and reading relevant files
+2. Create a script to reproduce the issue
+3. Edit the source code to resolve the issue
+4. Verify your fix works by running your script again
+5. Test edge cases to ensure your fix is robust
+6. Submit your changes and finish your work by issuing the following command: 
+`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+   Do not combine it with any other command. <important>After this command, you 
+cannot continue working on this task.</important>
+
+## Command Execution Rules
+
+You are operating in an environment where
+
+1. You issue at least one command
+2. The system executes the command(s) in a subshell
+3. You see the result(s)
+4. You write your next command(s)
+
+Each response should include:
+
+1. **Reasoning text** where you explain your analysis and plan
+2. At least one tool call with your command
+
+**CRITICAL REQUIREMENTS:**
+
+- Your response SHOULD include reasoning text explaining what you're doing
+- Your response MUST include AT LEAST ONE bash tool call
+- Directory or environment variable changes are not persistent. Every action is 
+executed in a new subshell.
+- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd 
+/path/to/working/dir && ...` or write/load environment variables from files
+- Submit your changes and finish your work by issuing the following command: 
+`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+  Do not combine it with any other command. <important>After this command, you 
+cannot continue working on this task.</important>
+
+Example of a CORRECT response:
+<example_response>
+I need to understand the structure of the repository first. Let me check what 
+files are in the current directory to get a better understanding of the 
+codebase.
+
+[Makes bash tool call with {"command": "ls -la"} as arguments]
+</example_response>
+
+<system_information>
+Linux 7.0.14-linuxkit #1 SMP PREEMPT Fri Oct 30 13:45:20 UTC 2026 aarch64
+</system_information>
+
+## Useful command examples
+
+### Create a new file:
+
+```bash
+cat <<'EOF' > newfile.py
+import numpy as np
+hello = "world"
+print(hello)
+EOF
+```
+
+### Edit files with sed:```bash
+# Replace all occurrences
+sed -i 's/old_string/new_string/g' filename.py
+
+# Replace only first occurrence
+sed -i 's/old_string/new_string/' filename.py
+
+# Replace first occurrence on line 1
+sed -i '1s/old_string/new_string/' filename.py
+
+# Replace all occurrences in lines 1-10
+sed -i '1,10s/old_string/new_string/g' filename.py
+```
+
+### View file content:
+
+```bash
+# View specific lines with numbers
+nl -ba filename.py | sed -n '10,20p'
+```
+
+### Any other command you want to run
+
+```bash
+anything
+```
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 1, $0.00):
+I will inspect the `/app` directory and check the existing files and examples.
+
+```
+ls -la /app
+```
+
+Tool:
+<returncode>
+0
+<output>
+total 12
+drwxr-xr-x 1 root root 4096 Nov 20 09:54 .
+drwxr-xr-x 1 root root 4096 Nov 21 18:24 ..
+drwxr-xr-x 2 root root 4096 Nov 20 09:54 examples
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 2, $0.00):
+```
+ls -la /app/examples
+```
+
+Tool:
+<returncode>
+0
+<output>
+total 128
+drwxr-xr-x 2 root root 4096 Nov 20 09:54 .
+drwxr-xr-x 1 root root 4096 Nov 20 09:54 ..
+-rw-r--r-- 1 root root   77 Nov 20 09:54 01_arithmetic.expected.json
+-rw-r--r-- 1 root root  116 Nov 20 09:54 01_arithmetic.input.json
+-rw-r--r-- 1 root root   78 Nov 20 09:54 02_literals.expected.json
+-rw-r--r-- 1 root root  112 Nov 20 09:54 02_literals.input.json
+-rw-r--r-- 1 root root   40 Nov 20 09:54 03_power_and_unary.expected.json
+-rw-r--r-- 1 root root   78 Nov 20 09:54 03_power_and_unary.input.json
+-rw-r--r-- 1 root root   62 Nov 20 09:54 04_text.expected.json
+-rw-r--r-- 1 root root  109 Nov 20 09:54 04_text.input.json
+-rw-r--r-- 1 root root   46 Nov 20 09:54 05_comparisons.expected.json
+-rw-r--r-- 1 root root   90 Nov 20 09:54 05_comparisons.input.json
+-rw-r--r-- 1 root root   62 Nov 20 09:54 06_sum_range.expected.json
+-rw-r--r-- 1 root root  119 Nov 20 09:54 06_sum_range.input.json
+-rw-r--r-- 1 root root   51 Nov 20 09:54 07_count.expected.json
+-rw-r--r-- 1 root root  107 Nov 20 09:54 07_count.input.json
+-rw-r--r-- 1 root root   58 Nov 20 09:54 08_if_logic.expected.json
+-rw-r--r-- 1 root root  130 Nov 20 09:54 08_if_logic.input.json
+-rw-r--r-- 1 root root   51 Nov 20 09:54 09_round.expected.json
+-rw-r--r-- 1 root root  128 Nov 20 09:54 09_round.input.json
+-rw-r--r-- 1 root root  165 Nov 20 09:54 10_errors.expected.json
+-rw-r--r-- 1 root root  130 Nov 20 09:54 10_errors.input.json
+-rw-r--r-- 1 root root   38 Nov 20 09:54 11_empty_cells.expected.json
+-rw-r--r-- 1 root root   79 Nov 20 09:54 11_empty_cells.input.json
+-rw-r--r-- 1 root root   95 Nov 20 09:54 12_cycle.expected.json
+-rw-r--r-- 1 root root   93 Nov 20 09:54 12_cycle.input.json
+-rw-r--r-- 1 root root   88 Nov 20 09:54 13_criteria.expected.json
+-rw-r--r-- 1 root root  191 Nov 20 09:54 13_criteria.input.json
+-rw-r--r-- 1 root root  148 Nov 20 09:54 14_lookup.expected.json
+-rw-r--r-- 1 root root  223 Nov 20 09:54 14_lookup.input.json
+-rw-r--r-- 1 root root  133 Nov 20 09:54 15_text_functions.expected.json
+-rw-r--r-- 1 root root  192 Nov 20 09:54 15_text_functions.input.json
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 3, $0.00):
+```
+head -n 50 /app/examples/*.input.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+==> /app/examples/01_arithmetic.input.json <==
+{
+  "cells": {
+    "A1": "5",
+    "A2": "3",
+    "B1": "=A1+A2*2",
+    "B2": "=(A1+A2)*2",
+    "B3": "=A1/A2"
+  }
+}
+
+==> /app/examples/02_literals.input.json <==
+{
+  "cells": {
+    "A1": " 42 ",
+    "A2": "hello",
+    "A3": "true",
+    "A4": "'007",
+    "A5": "12abc"
+  }
+}
+
+==> /app/examples/03_power_and_unary.input.json <==
+{
+  "cells": {
+    "A1": "=-3^2",
+    "A2": "=2^3^2",
+    "A3": "=2^-2"
+  }
+}
+
+==> /app/examples/04_text.input.json <==
+{
+  "cells": {
+    "A1": "Hi",
+    "A2": "=A1&\" \"&\"there\"",
+    "A3": "=LEN(A2)",
+    "A4": "=1&2"
+  }
+}
+
+==> /app/examples/05_comparisons.input.json <==
+{
+  "cells": {
+    "A1": "=1<2",
+    "A2": "=\"abc\"=\"ABC\"",
+    "A3": "=2>\"1\""
+  }
+}
+
+==> /app/examples/06_sum_range.input.json <==
+{
+  "cells": {
+    "A1": "1",
+    "A2": "2",
+    "A3": "x",
+    "B1": "=SUM(A1:A3)",
+    "B2": "=AVERAGE(A1:A3)"
+  }
+}
+
+==> /app/examples/07_count.input.json <==
+{
+  "cells": {
+    "A1": "1",
+    "A2": "two",
+    "B1": "=COUNT(A1:A3)",
+    "B2": "=COUNTA(A1:A3)"
+  }
+}
+
+==> /app/examples/08_if_logic.input.json <==
+{
+  "cells": {
+    "A1": "7",
+    "B1": "=IF(A1>5,\"big\",\"small\")",
+    "B2": "=AND(A1>1,A1<10)",
+    "B3": "=NOT(A1=7)"
+  }
+}
+
+==> /app/examples/09_round.input.json <==
+{
+  "cells": {
+    "A1": "=ROUND(3.14159,2)",
+    "A2": "=ROUND(0.5,0)",
+    "A3": "=ROUND(-1.5,0)",
+    "A4": "=ABS(-4)"
+  }
+}
+
+==> /app/examples/10_errors.input.json <==
+{
+  "cells": {
+    "A1": "=1/0",
+    "A2": "=\"a\"*2",
+    "A3": "=A1+1",
+    "A4": "=IFERROR(A1,0)",
+    "A5": "=BOGUS(1)"
+  }
+}
+
+==> /app/examples/11_empty_cells.input.json <==
+{
+  "cells": {
+    "A1": "=B1+1",
+    "A2": "=B1&\"x\"",
+    "A3": "=B1"
+  }
+}
+
+==> /app/examples/12_cycle.input.json <==
+{
+  "cells": {
+    "A1": "=A2+1",
+    "A2": "=A1+1",
+    "A3": "=IFERROR(A1,\"loop\")"
+  }
+}
+
+==> /app/examples/13_criteria.input.json <==
+{
+  "cells": {
+    "A1": "3",
+    "A2": "7",
+    "A3": "'7",
+    "A4": "apple",
+    "B1": "=COUNTIF(A1:A5,\">5\")",
+    "B2": "=SUMIF(A1:A4,\">5\")",
+    "B3": "=COUNTIF(A1:A4,\"a*\")"
+  }
+}
+
+==> /app/examples/14_lookup.input.json <==
+{
+  "cells": {
+    "A1": "1",
+    "A2": "5",
+    "A3": "10",
+    "B1": "low",
+    "B2": "mid",
+    "B3": "high",
+    "C1": "=VLOOKUP(5,A1:B3,2,FALSE)",
+    "C2": "=VLOOKUP(7,A1:B3,2)",
+    "C3": "=VLOOKUP(0,A1:B3,2)"
+  }
+}
+
+==> /app/examples/15_text_functions.input.json <==
+{
+  "cells": {
+    "A1": "  Hello   World  ",
+    "B1": "=TRIM(A1)",
+    "B2": "=UPPER(LEFT(B1,5))",
+    "B3": "=MID(B1,7,3)",
+    "B4": "=SUBSTITUTE(B1,\"o\",\"0\")",
+    "B5": "=$B$1"
+  }
+}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 4, $0.00):
+```
+head -n 50 /app/examples/*.expected.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+==> /app/examples/01_arithmetic.expected.json <==
+{
+  "A1": 5,
+  "A2": 3,
+  "B1": 11,
+  "B2": 16,
+  "B3": 1.6666666666666667
+}
+
+==> /app/examples/02_literals.expected.json <==
+{
+  "A1": 42,
+  "A2": "hello",
+  "A3": true,
+  "A4": "007",
+  "A5": "12abc"
+}
+
+==> /app/examples/03_power_and_unary.expected.json <==
+{
+  "A1": 9,
+  "A2": 64,
+  "A3": 0.25
+}
+
+==> /app/examples/04_text.expected.json <==
+{
+  "A1": "Hi",
+  "A2": "Hi there",
+  "A3": 8,
+  "A4": "12"
+}
+
+==> /app/examples/05_comparisons.expected.json <==
+{
+  "A1": true,
+  "A2": true,
+  "A3": false
+}
+
+==> /app/examples/06_sum_range.expected.json <==
+{
+  "A1": 1,
+  "A2": 2,
+  "A3": "x",
+  "B1": 3,
+  "B2": 1.5
+}
+
+==> /app/examples/07_count.expected.json <==
+{
+  "A1": 1,
+  "A2": "two",
+  "B1": 1,
+  "B2": 2
+}
+
+==> /app/examples/08_if_logic.expected.json <==
+{
+  "A1": 7,
+  "B1": "big",
+  "B2": true,
+  "B3": false
+}
+
+==> /app/examples/09_round.expected.json <==
+{
+  "A1": 3.14,
+  "A2": 1,
+  "A3": -2,
+  "A4": 4
+}
+
+==> /app/examples/10_errors.expected.json <==
+{
+  "A1": {
+    "error": "#DIV/0!"
+  },
+  "A2": {
+    "error": "#VALUE!"
+  },
+  "A3": {
+    "error": "#DIV/0!"
+  },
+  "A4": 0,
+  "A5": {
+    "error": "#NAME?"
+  }
+}
+
+==> /app/examples/11_empty_cells.expected.json <==
+{
+  "A1": 1,
+  "A2": "x",
+  "A3": 0
+}
+
+==> /app/examples/12_cycle.expected.json <==
+{
+  "A1": {
+    "error": "#CYCLE!"
+  },
+  "A2": {
+    "error": "#CYCLE!"
+  },
+  "A3": "loop"
+}
+
+==> /app/examples/13_criteria.expected.json <==
+{
+  "A1": 3,
+  "A2": 7,
+  "A3": "7",
+  "A4": "apple",
+  "B1": 2,
+  "B2": 7,
+  "B3": 1
+}
+
+==> /app/examples/14_lookup.expected.json <==
+{
+  "A1": 1,
+  "A2": 5,
+  "A3": 10,
+  "B1": "low",
+  "B2": "mid",
+  "B3": "high",
+  "C1": "mid",
+  "C2": "mid",
+  "C3": {
+    "error": "#N/A"
+  }
+}
+
+==> /app/examples/15_text_functions.expected.json <==
+{
+  "A1": "  Hello   World  ",
+  "B1": "Hello World",
+  "B2": "HELLO",
+  "B3": "Wor",
+  "B4": "Hell0 W0rld",
+  "B5": "Hello World"
+}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 5, $0.00):
+```
+python3 -c "
+import decimal
+from decimal import Decimal, ROUND_HALF_UP
+
+d = Decimal('-2.5')
+print('Decimal -2.5 ROUND_HALF_UP:', d.quantize(Decimal('1'), 
+rounding=ROUND_HALF_UP))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+Decimal -2.5 ROUND_HALF_UP: -3
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 6, $0.00):
+```
+cat /app/examples/*.expected.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+{
+  "A1": 5,
+  "A2": 3,
+  "B1": 11,
+  "B2": 16,
+  "B3": 1.6666666666666667
+}
+{
+  "A1": 42,
+  "A2": "hello",
+  "A3": true,
+  "A4": "007",
+  "A5": "12abc"
+}
+{
+  "A1": 9,
+  "A2": 64,
+  "A3": 0.25
+}
+{
+  "A1": "Hi",
+  "A2": "Hi there",
+  "A3": 8,
+  "A4": "12"
+}
+{
+  "A1": true,
+  "A2": true,
+  "A3": false
+}
+{
+  "A1": 1,
+  "A2": 2,
+  "A3": "x",
+  "B1": 3,
+  "B2": 1.5
+}
+{
+  "A1": 1,
+  "A2": "two",
+  "B1": 1,
+  "B2": 2
+}
+{
+  "A1": 7,
+  "B1": "big",
+  "B2": true,
+  "B3": false
+}
+{
+  "A1": 3.14,
+  "A2": 1,
+  "A3": -2,
+  "A4": 4
+}
+{
+  "A1": {
+    "error": "#DIV/0!"
+  },
+  "A2": {
+    "error": "#VALUE!"
+  },
+  "A3": {
+    "error": "#DIV/0!"
+  },
+  "A4": 0,
+  "A5": {
+    "error": "#NAME?"
+  }
+}
+{
+  "A1": 1,
+  "A2": "x",
+  "A3": 0
+}
+{
+  "A1": {
+    "error": "#CYCLE!"
+  },
+  "A2": {
+    "error": "#CYCLE!"
+  },
+  "A3": "loop"
+}
+{
+  "A1": 3,
+  "A2": 7,
+  "A3": "7",
+  "A4": "apple",
+  "B1": 2,
+  "B2": 7,
+  "B3": 1
+}
+{
+  "A1": 1,
+  "A2": 5,
+  "A3": 10,
+  "B1": "low",
+  "B2": "mid",
+  "B3": "high",
+  "C1": "mid",
+  "C2": "mid",
+  "C3": {
+    "error": "#N/A"
+  }
+}
+{
+  "A1": "  Hello   World  ",
+  "B1": "Hello World",
+  "B2": "HELLO",
+  "B3": "Wor",
+  "B4": "Hell0 W0rld",
+  "B5": "Hello World"
+}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 7, $0.00):
+```
+python3 -c "print(repr(1e15)); print(repr(1e16)); print(repr(1e20))"
+```
+
+Tool:
+<returncode>
+0
+<output>
+1000000000000000.0
+1e+16
+1e+20
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 8, $0.00):
+```
+python3 -c "
+for x in [3.0, -12.0, 0.5, 0.1, 1e20, 1e15]:
+    if abs(x) < 1e15 and x.is_integer():
+        s = str(int(x))
+    else:
+        s = repr(x)
+    print(x, '->', s)
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+3.0 -> 3
+-12.0 -> -12
+0.5 -> 0.5
+0.1 -> 0.1
+1e+20 -> 1e+20
+1000000000000000.0 -> 1000000000000000.0
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 9, $0.00):
+```
+python3 -c "
+import json
+d = {'A1': 5.0, 'B1': 5}
+print(json.dumps(d))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+{"A1": 5.0, "B1": 5}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 10, $0.00):
+```
+cat /app/examples/01_expected.json 2>/dev/null || cat 
+/app/examples/01_arithmetic.expected.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+{
+  "A1": 5,
+  "A2": 3,
+  "B1": 11,
+  "B2": 16,
+  "B3": 1.6666666666666667
+}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 11, $0.00):
+```
+python3 -c "
+import json
+for num in [5, 5.0, 1.6666666666666667]:
+    val = int(num) if isinstance(num, float) and num.is_integer() else num
+    print(val, type(val))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+5 <class 'int'>
+5 <class 'int'>
+1.6666666666666667 <class 'float'>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 12, $0.00):
+```
+cat <<'EOF' > /tmp/test_draft.py
+# Just testing parser concepts
+EOF
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 13, $0.00):
+```
+python3 -c "
+import re
+
+NUMBER_REGEX = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$')
+
+tests = ['5', '-3.5', '+2', '.5', '1e3', '1.5E-2', '0', '1.', '.0', '1e+3', 
+'1e-3']
+for t in tests:
+    assert NUMBER_REGEX.match(t.strip()), f'Failed on {t}'
+
+invalid = ['inf', '-inf', 'nan', '0x12', '1,000', '', '.', 'e3', '+', '-']
+for t in invalid:
+    assert not NUMBER_REGEX.match(t.strip()), f'Should fail on {t}'
+print('All number regex tests passed!')
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+All number regex tests passed!
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 14, $0.00):
+```
+python3 -c "
+import re
+
+pattern = re.compile(
+    r'\s*(?:'
+    r'(\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?'  # 1: number literal (unsigned)
+    r'|(\"\"|\"(?:[^\"]|\"\")*\")'        # 2: string literal
+    r'|(<=|>=|<>|<|>|=)'                   # 3: comparison operator
+    r'|([&+\-*/^(),:])'                    # 4: punctuation / operator
+    r'|(\$?[A-Za-z]+\$?[0-9]+(?![A-Za-z0-9]))'  # 5: cell ref or bogus ref
+    r'|([A-Za-z_][A-Za-z0-9_]*)'           # 6: identifier / function name / 
+true / false
+    r'|(\S)'                               # 7: invalid character
+    r')'
+)
+
+text = 'A1:B3 + SUM(1, \"hello \"\"world\"\", 5) <= 10^2'
+for m in pattern.finditer(text):
+    print(m.groups())
+"
+```
+
+Tool:
+<returncode>
+1
+<output>
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "/usr/local/lib/python3.12/re/__init__.py", line 228, in compile
+    return _compile(pattern, flags)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/__init__.py", line 307, in _compile
+    p = _compiler.compile(pattern, flags)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_compiler.py", line 750, in compile
+    p = _parser.parse(p, flags)
+        ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 979, in parse
+    p = _parse_sub(source, state, flags & SRE_FLAG_VERBOSE, 0)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 460, in _parse_sub
+    itemsappend(_parse(source, state, verbose, nested + 1,
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 862, in _parse
+    p = _parse_sub(source, state, sub_verbose, nested + 1)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 460, in _parse_sub
+    itemsappend(_parse(source, state, verbose, nested + 1,
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 862, in _parse
+    p = _parse_sub(source, state, sub_verbose, nested + 1)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 460, in _parse_sub
+    itemsappend(_parse(source, state, verbose, nested + 1,
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 687, in _parse
+    raise source.error("nothing to repeat",
+re.error: nothing to repeat at position 96
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 15, $0.00):
+```
+python3 -c "
+import re
+
+pattern = re.compile(
+    r'\s*(?:'
+    r'((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)'  # 1: number literal (unsigned)
+    r'|("(?:[^"]|"")*")'        # 2: string literal
+    r'|(<=|>=|<>|<|>|=)'         # 3: comparison operator
+    r'|([&+\-*/^(),:])'          # 4: punctuation / operator
+    r'|(\$?[A-Za-z]+\$?[0-9]+(?![A-Za-z0-9]))'  # 5: cell ref or bogus ref
+    r'|([A-Za-z_][A-Za-z0-9_]*)' # 6: identifier / function name / true / false
+    r'|(\S)'                     # 7: invalid character
+    r')'
+)
+
+text = 'A1:B3 + SUM(1, \"hello \"\"world\"\", 5) <= 10^2'
+for m in pattern.finditer(text):
+    print([g for g in m.groups() if g is not None])
+"
+```
+
+Tool:
+<returncode>
+2
+<output>
+/bin/sh: 7: Syntax error: "(" unexpected
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 16, $0.00):
+```
+cat << 'EOF' > /tmp/lexer_test.py
+import re
+
+pattern = re.compile(
+    r'\s*(?:'
+    r'((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)'  # 1: number literal (unsigned)
+    r'|("(?:[^"]|"")*")'        # 2: string literal
+    r'|(<=|>=|<>|<|>|=)'         # 3: comparison operator
+    r'|([&+\-*/^(),:])'          # 4: punctuation / operator
+    r'|(\$?[A-Za-z]+\$?[0-9]+(?![A-Za-z0-9]))'  # 5: cell ref or bogus ref
+    r'|([A-Za-z_][A-Za-z0-9_]*)' # 6: identifier / function name / true / false
+    r'|(\S)'                     # 7: invalid character
+    r')'
+)
+
+text = 'A1:B3 + SUM(1, "hello ""world""", 5) <= 10^2'
+for m in pattern.finditer(text):
+    print([g for g in m.groups() if g is not None])
+EOF
+python3 /tmp/lexer_test.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+['A1']
+[':']
+['B3']
+['+']
+['SUM']
+['(']
+['1']
+[',']
+['"hello ""world"""']
+[',']
+['5']
+[')']
+['<=']
+['10']
+['^']
+['2']
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 17, $0.00):
+```
+python3 -c "
+import re
+crit_pattern = re.compile(r'^(<=|>=|<>|<|>|=)?(.*)$')
+m = crit_pattern.match('<= 10')
+print(m.groups())
+m2 = crit_pattern.match('hello')
+print(m2.groups())
+m3 = crit_pattern.match('')
+print(m3.groups())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+('<=', ' 10')
+(None, 'hello')
+(None, '')
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 18, $0.00):
+```
+cat << 'EOF' > /tmp/wildcard_test.py
+import re
+
+def wildcard_to_regex(pat):
+    # Escape special characters, but * -> .*, ? -> ., and ~* -> \*, ~? -> \?, ~~
+-> ~
+    res = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        c = pat[i]
+        if c == '~' and i + 1 < n and pat[i+1] in ('*', '?', '~'):
+            res.append(re.escape(pat[i+1]))
+            i += 2
+        elif c == '*':
+            res.append('.*')
+            i += 1
+        elif c == '?':
+            res.append('.')
+            i += 1
+        else:
+            res.append(re.escape(c))
+            i += 1
+    return '^' + ''.join(res) + '$'
+
+for pat, test in [("a*", "apple"), ("a*e", "apple"), ("*~**", "hello*world"), 
+("?b?", "abc"), ("~?", "?")]:
+    rx = wildcard_to_regex(pat)
+    compiled = re.compile(rx, re.IGNORECASE)
+    print(pat, test, bool(compiled.match(test)))
+EOF
+python3 /tmp/wildcard_test.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+a* apple True
+a*e apple True
+*~** hello*world True
+?b? abc True
+~? ? True
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 19, $0.00):
+```
+python3 -c "
+import math
+from decimal import Decimal, ROUND_HALF_UP
+
+def round_excel(x, n):
+    # x is float, n is float truncated toward zero to int
+    n_int = int(n)
+    # x working on shortest decimal form of x (Python's repr)
+    # e.g. repr(1.005) -> '1.005'
+    s = repr(x)
+    d = Decimal(s)
+    # target exponent: 10^(-n_int)
+    # If n_int is positive, e.g. 2 -> Decimal('1e-2')
+    # If n_int is negative, e.g. -2 -> Decimal('1e2')
+    exp_str = '1e' + str(-n_int)
+    target = Decimal(exp_str)
+    res = d.quantize(target, rounding=ROUND_HALF_UP)
+    return float(res)
+
+print('3.14159, 2 ->', round_excel(3.14159, 2))
+print('0.5, 0 ->', round_excel(0.5, 0))
+print('-1.5, 0 ->', round_excel(-1.5, 0))
+print('-2.5, 0 ->', round_excel(-2.5, 0))
+print('2.5, 0 ->', round_excel(2.5, 0))
+print('1.005, 2 ->', round_excel(1.005, 2))
+print('1234, -2 ->', round_excel(1234, -2))
+print('0.5, 400 ->', round_excel(0.5, 400))
+print('123, -400 ->', round_excel(123, -400))
+"
+```
+
+Tool:
+<returncode>
+1
+<output>
+Traceback (most recent call last):
+  File "<string>", line 27, in <module>
+  File "<string>", line 17, in round_excel
+decimal.InvalidOperation: [<class 'decimal.InvalidOperation'>]
+3.14159, 2 -> 3.14
+0.5, 0 -> 1.0
+-1.5, 0 -> -2.0
+-2.5, 0 -> -3.0
+2.5, 0 -> 3.0
+1.005, 2 -> 1.01
+1234, -2 -> 1200.0
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 20, $0.00):
+```
+python3 -c "
+import decimal
+from decimal import Decimal, ROUND_HALF_UP
+
+def round_excel(x, n):
+    n_int = int(n)
+    s = repr(x)
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1000
+        ctx.Emin = -10000
+        ctx.Emax = 10000
+        d = Decimal(s)
+        exp_str = '1e' + str(-n_int)
+        target = Decimal(exp_str)
+        res = d.quantize(target, rounding=ROUND_HALF_UP)
+        return float(res)
+
+print('0.5, 400 ->', round_excel(0.5, 400))
+print('123, -400 ->', round_excel(123, -400))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+0.5, 400 -> 0.5
+123, -400 -> 0.0
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 21, $0.00):
+```
+python3 -c "
+import decimal
+from decimal import Decimal, ROUND_HALF_UP
+
+def round_excel(x, n):
+    n_int = int(n)
+    s = repr(x)
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1000
+        ctx.Emin = -10000
+        ctx.Emax = 10000
+        d = Decimal(s)
+        exp_str = '1e' + str(-n_int)
+        target = Decimal(exp_str)
+        res = d.quantize(target, rounding=ROUND_HALF_UP)
+        return float(res)
+
+print(round_excel(0.0, 0))
+print(round_excel(0.0, 2))
+print(round_excel(0.0, -2))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+0.0
+0.0
+0.0
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 22, $0.00):
+```
+cat << 'EOF' > /tmp/test_subst.py
+def substitute(text, old, new, k=None):
+    if old == "":
+        return text
+    if k is not None:
+        if k < 1:
+            raise ValueError("#VALUE!")
+        # Replace only k-th occurrence
+        start = 0
+        count = 0
+        found_idx = -1
+        while True:
+            idx = text.find(old, start)
+            if idx == -1:
+                break
+            count += 1
+            if count == k:
+                found_idx = idx
+                break
+            start = idx + len(old)
+        if found_idx == -1:
+            return text
+        return text[:found_idx] + new + text[found_idx + len(old):]
+    else:
+        # Replace every occurrence non-overlapping from left
+        # Notice str.replace in python does non-overlapping replacement from 
+left!
+        return text.replace(old, new)
+
+print(substitute("aaaa", "aa", "b")) # should be "bb"
+print(substitute("aaaa", "aa", "b", 2)) # should be "aab"
+print(substitute("aaaa", "aa", "b", 3)) # should be "aaaa"
+EOF
+python3 /tmp/test_subst.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+bb
+aab
+aaaa
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 23, $0.00):
+```
+cat << 'EOF' > /tmp/test_eval_ast.py
+# Prototype AST and evaluation
+import re
+
+print("Testing environment ready.")
+EOF
+python3 /tmp/test_eval_ast.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+Testing environment ready.
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 24, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens.py
+import re
+
+TOKEN_SPEC = [
+    ('NUMBER', r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?'),
+    ('STRING', r'"(?:[^"]|"")*"'),
+    ('COMP_OP', r'<=|>=|<>|<|>|='),
+    ('PUNCT', r'[&+\-*/^(),:]'),
+    ('REF', r'\$?[A-Za-z]+\$?[0-9]+'),
+    ('IDENT', r'[A-Za-z_][A-Za-z0-9_]*'),
+    ('DOLLAR', r'\$'),
+    ('SPACE', r'\s+'),
+    ('MISMATCH', r'.'),
+]
+tok_regex = '|'.join(f'(?P<{name}>{pattern})' for name, pattern in TOKEN_SPEC)
+prog = re.compile(tok_regex)
+
+def tokenize(s):
+    tokens = []
+    for mo in prog.finditer(s):
+        kind = mo.lastgroup
+        val = mo.group()
+        if kind == 'SPACE':
+            continue
+        tokens.append((kind, val))
+    return tokens
+
+print(tokenize("A1:B3 + SUM(1, \"hi\", $B$7)"))
+print(tokenize("=$A"))
+print(tokenize("1e-3"))
+print(tokenize("-2^2"))
+EOF
+python3 /tmp/test_tokens.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+[('REF', 'A1'), ('PUNCT', ':'), ('REF', 'B3'), ('PUNCT', '+'), ('IDENT', 'SUM'),
+('PUNCT', '('), ('NUMBER', '1'), ('PUNCT', ','), ('STRING', '"hi"'), ('PUNCT', 
+','), ('REF', '$B$7'), ('PUNCT', ')')]
+[('COMP_OP', '='), ('DOLLAR', '$'), ('IDENT', 'A')]
+[('NUMBER', '1e-3')]
+[('PUNCT', '-'), ('NUMBER', '2'), ('PUNCT', '^'), ('NUMBER', '2')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 25, $0.00):
+```
+python3 -c "
+import re
+tok_regex = r'\$?[A-Za-z]+\$?[0-9]+'
+print(bool(re.match(tok_regex, '12abc')))
+"
+```
+
+Tool:
+<returncode>
+1
+<output>
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "/usr/local/lib/python3.12/re/__init__.py", line 167, in match
+    return _compile(pattern, flags).match(string)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/__init__.py", line 307, in _compile
+    p = _compiler.compile(pattern, flags)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_compiler.py", line 750, in compile
+    p = _parser.parse(p, flags)
+        ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 979, in parse
+    p = _parse_sub(source, state, flags & SRE_FLAG_VERBOSE, 0)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 460, in _parse_sub
+    itemsappend(_parse(source, state, verbose, nested + 1,
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/re/_parser.py", line 687, in _parse
+    raise source.error("nothing to repeat",
+re.error: nothing to repeat at position 1
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 26, $0.00):
+```
+python3 -c "
+import re
+tok_regex = r'\$?[A-Za-z]+\$?[0-9]+'
+# Wait, why was there an error in bash? Because $? was expanded by bash!
+print('Bash variable expansion was the cause.')
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+Bash variable expansion was the cause.
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 27, $0.00):
+```
+cat << 'EOF' > /tmp/full_test.py
+import sys
+
+# Test cycle detection and topological sort / evaluation
+print("Test started")
+EOF
+python3 /tmp/full_test.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+Test started
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 28, $0.00):
+```
+cat << 'EOF' > /tmp/test_parse_and_cycle.py
+from collections import defaultdict
+
+# Graph of edges: cell -> set of referenced existing cells
+# We want to find ALL nodes that are part of a directed cycle.
+# Using Tarjan's strongly connected components (SCC) algorithm.
+def find_cyclic_cells(graph):
+    # graph: dict of cell -> iterable of referenced cells
+    # Returns a set of cells that belong to a cycle
+    index = 0
+    indices = {}
+    lowlink = {}
+    stack = []
+    on_stack = set()
+    cyclic = set()
+
+    def strongconnect(v):
+        nonlocal index
+        indices[v] = index
+        lowlink[v] = index
+        index += 1
+        stack.append(v)
+        on_stack.add(v)
+
+        for w in graph.get(v, []):
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+
+        if lowlink[v] == indices[v]:
+            scc = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                scc.append(w)
+                if w == v:
+                    break
+            # An SCC is a cycle if it has > 1 node OR a single node that has 
+self-loop
+            if len(scc) > 1:
+                cyclic.update(scc)
+            elif len(scc) == 1:
+                node = scc[0]
+                if node in graph.get(node, []):
+                    cyclic.add(node)
+
+    for node in list(graph.keys()):
+        if node not in indices:
+            strongconnect(node)
+
+    return cyclic
+
+# Test
+g = {
+    'A1': ['A2'],
+    'A2': ['A1'],
+    'A3': ['A1'],
+}
+print(find_cyclic_cells(g)) # Should be {'A1', 'A2'}
+EOF
+python3 /tmp/test_parse_and_cycle.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+{'A1', 'A2'}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 29, $0.00):
+```
+python3 -c "
+import math
+
+tests = [1e308 * 10, 10.0**400 if False else float('inf'), -float('inf')]
+for t in tests:
+    print(math.isinf(t))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+True
+True
+True
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 30, $0.00):
+```
+cat << 'EOF' > /tmp/test_criteria.py
+import re
+
+NUMBER_REGEX = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$')
+
+def parse_number_exact(s):
+    if not NUMBER_REGEX.match(s.strip()):
+        return None
+    try:
+        val = float(s.strip())
+        if val == float('inf') or val == float('-inf'):
+            return "OVERFLOW"
+        return val
+    except OverflowError:
+        return "OVERFLOW"
+
+def parse_criterion(crit_val):
+    if crit_val is None: # empty cell
+        return ("=", "")
+    if isinstance(crit_val, bool):
+        return ("=", crit_val)
+    if isinstance(crit_val, (int, float)):
+        return ("=", float(crit_val))
+    if isinstance(crit_val, str):
+        m = re.match(r'^(<=|>=|<>|<|>|=)?(.*)$', crit_val)
+        op = m.group(1) or '='
+        operand_str = m.group(2)
+        # Check if operand is number
+        num = parse_number_exact(operand_str)
+        if num == "OVERFLOW":
+            return ("#NUM!", None)
+        if num is not None:
+            return (op, num)
+        # Check if operand is TRUE / FALSE
+        op_strip = operand_str.strip().upper()
+        if op_strip == 'TRUE':
+            return (op, True)
+        if op_strip == 'FALSE':
+            return (op, False)
+        # Otherwise text
+        return (op, operand_str)
+    return ("=", crit_val)
+
+print(parse_criterion(">5"))
+print(parse_criterion("apple"))
+print(parse_criterion("<>"))
+print(parse_criterion(">1e400"))
+print(parse_criterion(True))
+EOF
+python3 /tmp/test_criteria.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+('>', 5.0)
+('=', 'apple')
+('<>', '')
+('#NUM!', None)
+('=', True)
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 31, $0.00):
+```
+cat << 'EOF' > /tmp/match_crit_test.py
+import re
+
+def wildcard_to_regex(pat):
+    res = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        c = pat[i]
+        if c == '~' and i + 1 < n and pat[i+1] in ('*', '?', '~'):
+            res.append(re.escape(pat[i+1]))
+            i += 2
+        elif c == '*':
+            res.append('.*')
+            i += 1
+        elif c == '?':
+            res.append('.')
+            i += 1
+        else:
+            res.append(re.escape(c))
+            i += 1
+    return '^' + ''.join(res) + '$'
+
+def cell_matches_eq(cell_val, operand):
+    # Empty operand
+    if operand == "":
+        return cell_val is None or cell_val == ""
+    # Number operand
+    if isinstance(operand, float):
+        if isinstance(cell_val, (int, float)) and not isinstance(cell_val, 
+bool):
+            return float(cell_val) == operand
+        if isinstance(cell_val, str):
+            # parse as number
+            # check if text is a number
+            import re
+            NUMBER_REGEX = 
+re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$')
+            if NUMBER_REGEX.match(cell_val.strip()):
+                try:
+                    cnum = float(cell_val.strip())
+                    return cnum == operand
+                except OverflowError:
+                    return False
+        return False
+    # Boolean operand
+    if isinstance(operand, bool):
+        return isinstance(cell_val, bool) and cell_val == operand
+    # Text operand
+    if isinstance(operand, str):
+        if not isinstance(cell_val, str):
+            return False
+        rx = wildcard_to_regex(operand)
+        return bool(re.match(rx, cell_val, re.IGNORECASE))
+    return False
+
+print("apple vs a*:", cell_matches_eq("apple", "a*"))
+print("7 vs 7:", cell_matches_eq(7.0, 7.0))
+print("'7' vs 7:", cell_matches_eq("7", 7.0))
+print("apple vs 7:", cell_matches_eq("apple", 7.0))
+EOF
+python3 /tmp/match_crit_test.py
+
+```
+
+Tool:
+<returncode>
+1
+<output>
+Traceback (most recent call last):
+  File "/tmp/match_crit_test.py", line 54, in <module>
+    print("apple vs a*:", cell_matches_eq("apple", "a*"))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/match_crit_test.py", line 51, in cell_matches_eq
+    return bool(re.match(rx, cell_val, re.IGNORECASE))
+                ^^
+UnboundLocalError: cannot access local variable 're' where it is not associated 
+with a value
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 32, $0.00):
+```
+python3 -c "
+import re
+
+NUMBER_REGEX = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$')
+
+def wildcard_to_regex(pat):
+    res = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        c = pat[i]
+        if c == '~' and i + 1 < n and pat[i+1] in ('*', '?', '~'):
+            res.append(re.escape(pat[i+1]))
+            i += 2
+        elif c == '*':
+            res.append('.*')
+            i += 1
+        elif c == '?':
+            res.append('.')
+            i += 1
+        else:
+            res.append(re.escape(c))
+            i += 1
+    return '^' + ''.join(res) + '$'
+
+def cell_matches_eq(cell_val, operand):
+    if operand == '':
+        return cell_val is None or cell_val == ''
+    if isinstance(operand, float):
+        if isinstance(cell_val, (int, float)) and not isinstance(cell_val, 
+bool):
+            return float(cell_val) == operand
+        if isinstance(cell_val, str):
+            if NUMBER_REGEX.match(cell_val.strip()):
+                try:
+                    cnum = float(cell_val.strip())
+                    return cnum == operand
+                except OverflowError:
+                    return False
+        return False
+    if isinstance(operand, bool):
+        return isinstance(cell_val, bool) and cell_val == operand
+    if isinstance(operand, str):
+        if not isinstance(cell_val, str):
+            return False
+        rx = wildcard_to_regex(operand)
+        return bool(re.match(rx, cell_val, re.IGNORECASE))
+    return False
+
+print('apple vs a*:', cell_matches_eq('apple', 'a*'))
+print('7 vs 7:', cell_matches_eq(7.0, 7.0))
+print(\"'7' vs 7:\", cell_matches_eq('7', 7.0))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+apple vs a*: True
+7 vs 7: True
+'7' vs 7: True
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 33, $0.00):
+```
+python3 -c "
+import re
+crit_pattern = re.compile(r'^(<=|>=|<>|<|>|=)?(.*)$')
+m = crit_pattern.match('< 3')
+print(repr(m.group(1)), repr(m.group(2)))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+'<' ' 3'
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 34, $0.00):
+```
+python3 -c "
+import re
+crit_pattern = re.compile(r'^(<=|>=|<>|<|>|=)?\s*(.*)$')
+m = crit_pattern.match('< 3')
+print(repr(m.group(1)), repr(m.group(2)))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+'<' '3'
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 35, $0.00):
+```
+python3 -c "
+import re
+crit_pattern = re.compile(r'^(<=|>=|<>|<|>|=)?(.*)$')
+m = crit_pattern.match(' apple ')
+print(repr(m.group(1)), repr(m.group(2)))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+None ' apple '
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 36, $0.00):
+```
+cat << 'EOF' > /tmp/test_full_sheet.py
+import re
+import json
+
+print("Setting up full implementation test...")
+EOF
+python3 /tmp/test_full_sheet.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+Setting up full implementation test...
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 37, $0.00):
+```
+python3 -c "
+import re
+crit_pattern = re.compile(r'^(<=|>=|<>|<|>|=)?(.*)$')
+m = crit_pattern.match(' apple ')
+op = m.group(1) or '='
+operand = m.group(2)
+if m.group(1) is not None:
+    # There was an explicit operator, strip leading spaces
+    operand = operand.lstrip(' ')
+print(repr(op), repr(operand))
+
+m2 = crit_pattern.match('apple')
+op2 = m2.group(1) or '='
+operand2 = m2.group(2)
+if m2.group(1) is not None:
+    operand2 = operand2.lstrip(' ')
+print(repr(op2), repr(operand2))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+'=' ' apple '
+'=' 'apple'
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 38, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens2.py
+import re
+
+TOKEN_REGEX = re.compile(
+    r'\s*(?:'
+    r'(?P<NUM>(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)'
+    r'|(?P<STR>"(?:[^"]|"")*")'
+    r'|(?P<COMP><=|>=|<>|<|>|=)'
+    r'|(?P<PUNCT>[&+\-*/^(),:])'
+    r'|(?P<NAME>\$?[A-Za-z]+\$?[0-9]+(?![A-Za-z0-9])|[A-Za-z_][A-Za-z0-9_]*)'
+    r'|(?P<ERR>\S)'
+    r')'
+)
+
+def tokenize(s):
+    tokens = []
+    pos = 0
+    while pos < len(s):
+        m = TOKEN_REGEX.match(s, pos)
+        if not m:
+            break
+        pos = m.end()
+        # Find which group matched
+        kind = m.lastgroup
+        val = m.group(kind)
+        tokens.append((kind, val))
+    if pos < len(s):
+        tokens.append(('ERR', s[pos:]))
+    return tokens
+
+print(tokenize('A1:B3 + SUM(1,,2)'))
+print(tokenize('1 2'))
+print(tokenize('A$$1'))
+print(tokenize('$A'))
+print(tokenize('$B$7'))
+EOF
+python3 /tmp/test_tokens2.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+[('NAME', 'A1'), ('PUNCT', ':'), ('NAME', 'B3'), ('PUNCT', '+'), ('NAME', 
+'SUM'), ('PUNCT', '('), ('NUM', '1'), ('PUNCT', ','), ('PUNCT', ','), ('NUM', 
+'2'), ('PUNCT', ')')]
+[('NUM', '1'), ('NUM', '2')]
+[('NAME', 'A'), ('ERR', '$'), ('ERR', '$'), ('NUM', '1')]
+[('ERR', '$'), ('NAME', 'A')]
+[('NAME', '$B$7')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 39, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens3.py
+import re
+
+# Match one token from current position:
+# 1. Skip leading whitespace
+# 2. Match token
+TOKEN_PATTERNS = [
+    ('NUM', re.compile(r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?')),
+    ('STR', re.compile(r'"(?:[^"]|"")*"')),
+    ('COMP', re.compile(r'<=|>=|<>|<|>|=')),
+    ('PUNCT', re.compile(r'[&+\-*/^(),:]')),
+    ('NAME', re.compile(r'\$?[A-Za-z]+\$?[0-9]+|[A-Za-z_][A-Za-z0-9_]*')),
+]
+
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        matched = False
+        for kind, pat in TOKEN_PATTERNS:
+            m = pat.match(s, pos)
+            if m:
+                tokens.append((kind, m.group()))
+                pos = m.end()
+                matched = True
+                break
+        if not matched:
+            tokens.append(('ERR', s[pos]))
+            pos += 1
+    return tokens
+
+print(tokenize('A1:B3 + SUM(1,,2)'))
+print(tokenize('1 2'))
+print(tokenize('A$$1'))
+print(tokenize('$A'))
+print(tokenize('$B$7'))
+EOF
+python3 /tmp/test_tokens3.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+[('NAME', 'A1'), ('PUNCT', ':'), ('NAME', 'B3'), ('PUNCT', '+'), ('NAME', 
+'SUM'), ('PUNCT', '('), ('NUM', '1'), ('PUNCT', ','), ('PUNCT', ','), ('NUM', 
+'2'), ('PUNCT', ')')]
+[('NUM', '1'), ('NUM', '2')]
+[('NAME', 'A'), ('ERR', '$'), ('ERR', '$'), ('NUM', '1')]
+[('ERR', '$'), ('NAME', 'A')]
+[('NAME', '$B$7')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 40, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens4.py
+import re
+
+TOKEN_PATTERNS = [
+    ('NUM', 
+re.compile(r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])')),
+    ('STR', re.compile(r'"(?:[^"]|"")*"')),
+    ('COMP', re.compile(r'<=|>=|<>|<|>|=')),
+    ('PUNCT', re.compile(r'[&+\-*/^(),:]')),
+    ('NAME', re.compile(r'\$?[A-Za-z]+\$?[0-9]+|[A-Za-z_][A-Za-z0-9_]*')),
+]
+
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        matched = False
+        for kind, pat in TOKEN_PATTERNS:
+            m = pat.match(s, pos)
+            if m:
+                tokens.append((kind, m.group()))
+                pos = m.end()
+                matched = True
+                break
+        if not matched:
+            tokens.append(('ERR', s[pos]))
+            pos += 1
+    return tokens
+
+print(tokenize('1A'))
+EOF
+python3 /tmp/test_tokens4.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+[('ERR', '1'), ('NAME', 'A')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 41, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens5.py
+import re
+
+TOKEN_PATTERNS = [
+    ('NUM', 
+re.compile(r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_.])')),
+    ('STR', re.compile(r'"(?:[^"]|"")*"')),
+    ('COMP', re.compile(r'<=|>=|<>|<|>|=')),
+    ('PUNCT', re.compile(r'[&+\-*/^(),:]')),
+    ('NAME', 
+re.compile(r'(?:\$?[A-Za-z]+\$?[0-9]+|[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_$])')
+),
+]
+
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        matched = False
+        for kind, pat in TOKEN_PATTERNS:
+            m = pat.match(s, pos)
+            if m:
+                tokens.append((kind, m.group()))
+                pos = m.end()
+                matched = True
+                break
+        if not matched:
+            tokens.append(('ERR', s[pos]))
+            pos += 1
+    return tokens
+
+print(tokenize('1.5.5'))
+print(tokenize('A$1$2'))
+EOF
+python3 /tmp/test_tokens5.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+[('ERR', '1'), ('ERR', '.'), ('NUM', '5.5')]
+[('ERR', 'A'), ('ERR', '$'), ('NUM', '1'), ('ERR', '$'), ('NUM', '2')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 42, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens6.py
+import re
+
+TOKEN_PATTERNS = [
+    ('NUM', 
+re.compile(r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_.])')),
+    ('STR', re.compile(r'"(?:[^"]|"")*"')),
+    ('COMP', re.compile(r'<=|>=|<>|<|>|=')),
+    ('PUNCT', re.compile(r'[&+\-*/^(),:]')),
+    ('NAME', 
+re.compile(r'(?:\$?[A-Za-z]+\$?[0-9]+|[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_$])')
+),
+]
+
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        matched = False
+        for kind, pat in TOKEN_PATTERNS:
+            m = pat.match(s, pos)
+            if m:
+                tokens.append((kind, m.group()))
+                pos = m.end()
+                matched = True
+                break
+        if not matched:
+            tokens.append(('ERR', s[pos]))
+            pos += 1
+    return tokens
+
+print(tokenize('1.5.5'))
+EOF
+python3 /tmp/test_tokens6.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+[('ERR', '1'), ('ERR', '.'), ('NUM', '5.5')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 43, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens7.py
+import re
+
+TOKEN_PATTERNS = [
+    ('STR', re.compile(r'"(?:[^"]|"")*"')),
+    ('COMP', re.compile(r'<=|>=|<>|<|>|=')),
+    ('PUNCT', re.compile(r'[&+\-*/^(),:]')),
+    ('NAME', re.compile(r'\$?[A-Za-z]+\$?[0-9]+|[A-Za-z_][A-Za-z0-9_]*')),
+    ('NUM', re.compile(r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?')),
+]
+
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        matched = False
+        for kind, pat in TOKEN_PATTERNS:
+            m = pat.match(s, pos)
+            if m:
+                # Extra check: if NUM or NAME, ensure it doesn't leave an 
+immediately adjoining identifier/num char
+                # e.g. 1a -> NUM matches 1, but next char is 'a'.
+                end = m.end()
+                if kind == 'NUM':
+                    if end < n and (s[end].isalnum() or s[end] in '._$'):
+                        continue
+                elif kind == 'NAME':
+                    if end < n and (s[end].isalnum() or s[end] in '_$'):
+                        continue
+                tokens.append((kind, m.group()))
+                pos = end
+                matched = True
+                break
+        if not matched:
+            tokens.append(('ERR', s[pos]))
+            pos += 1
+    return tokens
+
+print(tokenize('1.5.5'))
+print(tokenize('1a'))
+print(tokenize('a1'))
+print(tokenize('$b$7'))
+print(tokenize('=$a'))
+print(tokenize('SUM(1, 2)'))
+EOF
+python3 /tmp/test_tokens7.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+[('ERR', '1'), ('ERR', '.'), ('NUM', '5.5')]
+[('ERR', '1'), ('NAME', 'a')]
+[('NAME', 'a1')]
+[('NAME', '$b$7')]
+[('COMP', '='), ('ERR', '$'), ('NAME', 'a')]
+[('NAME', 'SUM'), ('PUNCT', '('), ('NUM', '1'), ('PUNCT', ','), ('NUM', '2'), 
+('PUNCT', ')')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 44, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens8.py
+import re
+
+TOKEN_PATTERNS = [
+    ('STR', re.compile(r'"(?:[^"]|"")*"')),
+    ('COMP', re.compile(r'<=|>=|<>|<|>|=')),
+    ('PUNCT', re.compile(r'[&+\-*/^(),:]')),
+    ('NAME', re.compile(r'\$?[A-Za-z]+\$?[0-9]+|[A-Za-z_][A-Za-z0-9_]*')),
+    ('NUM', re.compile(r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?')),
+]
+
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        matched = False
+        for kind, pat in TOKEN_PATTERNS:
+            m = pat.match(s, pos)
+            if m:
+                end = m.end()
+                if kind == 'NUM':
+                    if end < n and (s[end].isalnum() or s[end] in '._$'):
+                        continue
+                elif kind == 'NAME':
+                    if end < n and (s[end].isalnum() or s[end] in '_$'):
+                        continue
+                tokens.append((kind, m.group()))
+                pos = end
+                matched = True
+                break
+        if not matched:
+            tokens.append(('ERR', s[pos]))
+            pos += 1
+    return tokens
+
+print(tokenize('1..2'))
+EOF
+python3 /tmp/test_tokens8.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+[('ERR', '1'), ('ERR', '.'), ('NUM', '.2')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 45, $0.00):
+```
+cat << 'EOF' > /tmp/test_tokens9.py
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        ch = s[pos]
+        # String literal
+        if ch == '"':
+            end = pos + 1
+            while end < n:
+                if s[end] == '"':
+                    if end + 1 < n and s[end+1] == '"':
+                        end += 2
+                    else:
+                        end += 1
+                        break
+                else:
+                    end += 1
+            else:
+                # Unclosed string
+                tokens.append(('ERR', s[pos:]))
+                break
+            tokens.append(('STR', s[pos:end]))
+            pos = end
+            continue
+        
+        # Operators / Punctuation
+        if s[pos:pos+2] in ('<=', '>=', '<>'):
+            tokens.append(('COMP', s[pos:pos+2]))
+            pos += 2
+            continue
+        if ch in ('<', '>', '='):
+            tokens.append(('COMP', ch))
+            pos += 1
+            continue
+        if ch in ('&', '+', '-', '*', '/', '^', '(', ')', ',', ':'):
+            tokens.append(('PUNCT', ch))
+            pos += 1
+            continue
+            
+        # Number literal: digits with optional decimal point, or . followed by 
+digits, etc.
+        # Check if starts with digit or ('.' followed by digit)
+        if ch.isdigit() or (ch == '.' and pos + 1 < n and s[pos+1].isdigit()):
+            start = pos
+            has_dot = False
+            if s[pos] == '.':
+                has_dot = True
+                pos += 1
+            while pos < n and s[pos].isdigit():
+                pos += 1
+            if not has_dot and pos < n and s[pos] == '.':
+                # check if next is digit or e or punctuation
+                has_dot = True
+                pos += 1
+                while pos < n and s[pos].isdigit():
+                    pos += 1
+            if pos < n and s[pos] in ('e', 'E'):
+                e_pos = pos
+                pos += 1
+                if pos < n and s[pos] in ('+', '-'):
+                    pos += 1
+                if pos < n and s[pos].isdigit():
+                    while pos < n and s[pos].isdigit():
+                        pos += 1
+                else:
+                    # Not a valid exponent, rewind to e_pos
+                    pos = e_pos
+            # Now, if next char is an identifier character (letter, underscore, 
+dollar, another dot):
+            # Then this is not a valid number token on its own or it's malformed
+            if pos < n and (s[pos].isalpha() or s[pos] in ('_', '$', '.')):
+                # Invalid token
+                while pos < n and not s[pos].isspace() and s[pos] not in ('&', 
+'+', '-', '*', '/', '^', '(', ')', ',', ':', '<', '>', '='):
+                    pos += 1
+                tokens.append(('ERR', s[start:pos]))
+            else:
+                tokens.append(('NUM', s[start:pos]))
+            continue
+            
+        # Identifier or Cell Reference (may start with '$' or letter or '_')
+        if ch == '$' or ch.isalpha() or ch == '_':
+            start = pos
+            while pos < n and (s[pos].isalnum() or s[pos] in ('_', '$')):
+                pos += 1
+            tokens.append(('NAME', s[start:pos]))
+            continue
+            
+        # Any other char is an error
+        tokens.append(('ERR', ch))
+        pos += 1
+        
+    return tokens
+
+for t in ["A1:B3", "1.5.5", "1e2", "1e", "1a", "A$$1", "=$A", "SUM(1,,2)", 
+'"hello ""world"""', "=foo"]:
+    print(t, '->', tokenize(t))
+EOF
+python3 /tmp/test_tokens9.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+A1:B3 -> [('NAME', 'A1'), ('PUNCT', ':'), ('NAME', 'B3')]
+1.5.5 -> [('ERR', '1.5.5')]
+1e2 -> [('NUM', '1e2')]
+1e -> [('ERR', '1e')]
+1a -> [('ERR', '1a')]
+A$$1 -> [('NAME', 'A$$1')]
+=$A -> [('COMP', '='), ('NAME', '$A')]
+SUM(1,,2) -> [('NAME', 'SUM'), ('PUNCT', '('), ('NUM', '1'), ('PUNCT', ','), 
+('PUNCT', ','), ('NUM', '2'), ('PUNCT', ')')]
+"hello ""world""" -> [('STR', '"hello ""world"""')]
+=foo -> [('COMP', '='), ('NAME', 'foo')]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 46, $0.00):
+```
+cat << 'EOF' > /tmp/test_eval_full.py
+import re
+import math
+import decimal
+from decimal import Decimal, ROUND_HALF_UP
+
+KNOWN_FUNCTIONS = {
+    'SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNT', 'COUNTA',
+    'IF', 'AND', 'OR', 'NOT', 'ROUND', 'ABS', 'LEN',
+    'CONCAT', 'IFERROR', 'COUNTIF', 'SUMIF', 'AVERAGEIF',
+    'VLOOKUP', 'LEFT', 'RIGHT', 'MID', 'UPPER', 'LOWER',
+    'TRIM', 'SUBSTITUTE'
+}
+
+def parse_cell_name(name):
+    # Match cell reference: optional $, letter A-Z, optional $, 1-99
+    # e.g. $B$7, B7, etc.
+    # Return (col, row) where col is 1-26, row is 1-99
+    m = re.match(r'^\$?([A-Za-z]+)\$?([0-9]+)$', name)
+    if not m:
+        return 'PARSE_ERR'
+    col_str, row_str = m.group(1).upper(), m.group(2)
+    # Check if col is A-Z (single letter) and row is 1-99
+    # Note: A0 is invalid, A100 is invalid, AA1 is invalid
+    if len(col_str) == 1 and 'A' <= col_str <= 'Z':
+        col = ord(col_str) - ord('A') + 1
+    else:
+        return 'REF_ERR' # outside A-Z
+    
+    # Check row
+    if row_str.startswith('0') or not (1 <= int(row_str) <= 99):
+        return 'REF_ERR' # outside 1-99
+    row = int(row_str)
+    return (col, row)
+
+def format_cell_ref(col, row):
+    return f"{chr(ord('A') + col - 1)}{row}"
+
+print(parse_cell_name('$B$7'))
+print(parse_cell_name('AA1'))
+print(parse_cell_name('A0'))
+print(parse_cell_name('A100'))
+print(parse_cell_name('A$$1'))
+EOF
+python3 /tmp/test_eval_full.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+(2, 7)
+REF_ERR
+REF_ERR
+REF_ERR
+PARSE_ERR
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 47, $0.00):
+```
+cat << 'EOF' > /tmp/parse_ast.py
+import re
+import math
+import decimal
+from decimal import Decimal, ROUND_HALF_UP
+
+# Error representations
+class CellError:
+    def __init__(self, msg):
+        self.msg = msg
+    def __repr__(self):
+        return f"CellError({self.msg})"
+    def to_json(self):
+        return {"error": self.msg}
+
+ERR_DIV0 = CellError("#DIV/0!")
+ERR_VALUE = CellError("#VALUE!")
+ERR_REF = CellError("#REF!")
+ERR_NAME = CellError("#NAME?")
+ERR_NUM = CellError("#NUM!")
+ERR_PARSE = CellError("#PARSE!")
+ERR_NA = CellError("#N/A")
+ERR_CYCLE = CellError("#CYCLE!")
+
+KNOWN_FUNCTIONS = {
+    'SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNT', 'COUNTA',
+    'IF', 'AND', 'OR', 'NOT', 'ROUND', 'ABS', 'LEN',
+    'CONCAT', 'IFERROR', 'COUNTIF', 'SUMIF', 'AVERAGEIF',
+    'VLOOKUP', 'LEFT', 'RIGHT', 'MID', 'UPPER', 'LOWER',
+    'TRIM', 'SUBSTITUTE'
+}
+
+def parse_cell_name(name):
+    # Match cell reference: optional $, letter A-Z, optional $, 1-99
+    # Format must be ^(\$?[A-Za-z]+)(\$?[0-9]+)$
+    m = re.match(r'^(\$?[A-Za-z]+)(\$?[0-9]+)$', name)
+    if not m:
+        return 'PARSE_ERR'
+    c_part, r_part = m.group(1), m.group(2)
+    col_str = c_part.replace('$', '').upper()
+    row_str = r_part.replace('$', '')
+    if c_part.count('$') > 1 or r_part.count('$') > 1:
+        return 'PARSE_ERR'
+    
+    # Check if col is single letter A-Z
+    if len(col_str) != 1 or not ('A' <= col_str <= 'Z'):
+        return 'REF_ERR'
+    
+    # Check row
+    if row_str.startswith('0') or not (1 <= int(row_str) <= 99):
+        return 'REF_ERR'
+        
+    return (ord(col_str) - ord('A') + 1, int(row_str))
+
+# Tokenizer
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        ch = s[pos]
+        if ch == '"':
+            end = pos + 1
+            while end < n:
+                if s[end] == '"':
+                    if end + 1 < n and s[end+1] == '"':
+                        end += 2
+                    else:
+                        end += 1
+                        break
+                else:
+                    end += 1
+            else:
+                tokens.append(('ERR', s[pos:]))
+                break
+            tokens.append(('STR', s[pos:end]))
+            pos = end
+            continue
+            
+        if s[pos:pos+2] in ('<=', '>=', '<>'):
+            tokens.append(('COMP', s[pos:pos+2]))
+            pos += 2
+            continue
+        if ch in ('<', '>', '='):
+            tokens.append(('COMP', ch))
+            pos += 1
+            continue
+        if ch in ('&', '+', '-', '*', '/', '^', '(', ')', ',', ':'):
+            tokens.append(('PUNCT', ch))
+            pos += 1
+            continue
+            
+        if ch.isdigit() or (ch == '.' and pos + 1 < n and s[pos+1].isdigit()):
+            start = pos
+            has_dot = False
+            if s[pos] == '.':
+                has_dot = True
+                pos += 1
+            while pos < n and s[pos].isdigit():
+                pos += 1
+            if not has_dot and pos < n and s[pos] == '.':
+                has_dot = True
+                pos += 1
+                while pos < n and s[pos].isdigit():
+                    pos += 1
+            if pos < n and s[pos] in ('e', 'E'):
+                e_pos = pos
+                pos += 1
+                if pos < n and s[pos] in ('+', '-'):
+                    pos += 1
+                if pos < n and s[pos].isdigit():
+                    while pos < n and s[pos].isdigit():
+                        pos += 1
+                else:
+                    pos = e_pos
+            if pos < n and (s[pos].isalpha() or s[pos] in ('_', '$', '.')):
+                while pos < n and not s[pos].isspace() and s[pos] not in ('&', 
+'+', '-', '*', '/', '^', '(', ')', ',', ':', '<', '>', '='):
+                    pos += 1
+                tokens.append(('ERR', s[start:pos]))
+            else:
+                tokens.append(('NUM', s[start:pos]))
+            continue
+            
+        if ch == '$' or ch.isalpha() or ch == '_':
+            start = pos
+            while pos < n and (s[pos].isalnum() or s[pos] in ('_', '$')):
+                pos += 1
+            tokens.append(('NAME', s[start:pos]))
+            continue
+            
+        tokens.append(('ERR', ch))
+        pos += 1
+    return tokens
+
+# Parser
+class Parser:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self):
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos]
+        return (None, None)
+
+    def next(self):
+        tok = self.peek()
+        self.pos += 1
+        return tok
+
+    def parse(self):
+        if not self.tokens:
+            raise ValueError("Empty formula")
+        ast = self.expr_comp()
+        if self.pos < len(self.tokens):
+            raise ValueError(f"Unconsumed tokens: {self.tokens[self.pos:]}")
+        return ast
+
+    # 1. Comparison: = <> < <= > >= (left associative)
+    def expr_comp(self):
+        node = self.expr_concat()
+        while True:
+            tok, val = self.peek()
+            if tok == 'COMP':
+                self.next()
+                right = self.expr_concat()
+                node = ('BINOP', val, node, right)
+            else:
+                break
+        return node
+
+    # 2. Concat: & (left associative)
+    def expr_concat(self):
+        node = self.expr_add_sub()
+        while True:
+            tok, val = self.peek()
+            if tok == 'PUNCT' and val == '&':
+                self.next()
+                right = self.expr_add_sub()
+                node = ('BINOP', '&', node, right)
+            else:
+                break
+        return node
+
+    # 3. Add / Sub: + - (left associative)
+    def expr_add_sub(self):
+        node = self.expr_mul_div()
+        while True:
+            tok, val = self.peek()
+            if tok == 'PUNCT' and val in ('+', '-'):
+                self.next()
+                right = self.expr_mul_div()
+                node = ('BINOP', val, node, right)
+            else:
+                break
+        return node
+
+    # 4. Mul / Div: * / (left associative)
+    def expr_mul_div(self):
+        node = self.expr_power()
+        while True:
+            tok, val = self.peek()
+            if tok == 'PUNCT' and val in ('*', '/'):
+                self.next()
+                right = self.expr_power()
+                node = ('BINOP', val, node, right)
+            else:
+                break
+        return node
+
+    # 5. Power: ^ (left associative: 2^3^2 = (2^3)^2)
+    def expr_power(self):
+        node = self.expr_unary()
+        while True:
+            tok, val = self.peek()
+            if tok == 'PUNCT' and val == '^':
+                self.next()
+                right = self.expr_unary()
+                node = ('BINOP', '^', node, right)
+            else:
+                break
+        return node
+
+    # 6. Unary: - + (binds tighter than ^)
+    def expr_unary(self):
+        tok, val = self.peek()
+        if tok == 'PUNCT' and val in ('+', '-'):
+            self.next()
+            operand = self.expr_unary()
+            return ('UNARY', val, operand)
+        return self.expr_primary()
+
+    # Primary: literal, ref, range, func call, paren expr
+    def expr_primary(self):
+        tok, val = self.peek()
+        if tok == 'NUM':
+            self.next()
+            try:
+                num = float(val)
+                if math.isinf(num):
+                    return ('NUM_ERR', ERR_NUM)
+                return ('LIT_NUM', num)
+            except OverflowError:
+                return ('NUM_ERR', ERR_NUM)
+
+        if tok == 'STR':
+            self.next()
+            # Unescape double double quotes: "a""b" -> a"b
+            inner = val[1:-1].replace('""', '"')
+            return ('LIT_STR', inner)
+
+        if tok == 'NAME':
+            self.next()
+            upper_name = val.upper()
+            if upper_name == 'TRUE':
+                return ('LIT_BOOL', True)
+            if upper_name == 'FALSE':
+                return ('LIT_BOOL', False)
+
+            # Check if followed by '(' -> function call
+            next_tok, next_val = self.peek()
+            if next_tok == 'PUNCT' and next_val == '(':
+                self.next() # consume '('
+                args = []
+                tok2, val2 = self.peek()
+                if tok2 == 'PUNCT' and val2 == ')':
+                    # empty args
+                    self.next()
+                else:
+                    while True:
+                        # argument can be expr_comp or a range A1:B2
+                        arg_node = self.expr_comp()
+                        # check if followed by ':'
+                        if self.peek() == ('PUNCT', ':'):
+                            self.next()
+                            right_node = self.expr_comp()
+                            arg_node = ('RANGE', arg_node, right_node)
+                        args.append(arg_node)
+                        tok_sep, val_sep = self.peek()
+                        if tok_sep == 'PUNCT' and val_sep == ',':
+                            self.next()
+                            continue
+                        elif tok_sep == 'PUNCT' and val_sep == ')':
+                            self.next()
+                            break
+                        else:
+                            raise ValueError(f"Expected ',' or ')' in func args,
+got {tok_sep} {val_sep}")
+                return ('CALL', upper_name, args)
+
+            # Otherwise, it must be a cell reference or range start or bad 
+identifier
+            res = parse_cell_name(val)
+            if res == 'PARSE_ERR':
+                raise ValueError(f"Invalid reference syntax: {val}")
+            if res == 'REF_ERR':
+                node = ('REF_ERR', ERR_REF)
+            else:
+                node = ('CELL_REF', res[0], res[1])
+
+            # Check if followed by ':'
+            if self.peek() == ('PUNCT', ':'):
+                self.next()
+                # consume next primary (cell ref)
+                tok_r, val_r = self.peek()
+                if tok_r == 'NAME':
+                    self.next()
+                    res_r = parse_cell_name(val_r)
+                    if res_r == 'PARSE_ERR':
+                        raise ValueError(f"Invalid reference syntax: {val_r}")
+                    if res_r == 'REF_ERR':
+                        right_node = ('REF_ERR', ERR_REF)
+                    else:
+                        right_node = ('CELL_REF', res_r[0], res_r[1])
+                    return ('RANGE', node, right_node)
+                else:
+                    raise ValueError(f"Expected cell ref after ':', got {tok_r} 
+{val_r}")
+
+            if isinstance(node, tuple) and node[0] == 'REF_ERR':
+                return node
+            if isinstance(node, tuple) and node[0] == 'CELL_REF':
+                return node
+            # If not a valid cell ref, and not function, it's an unknown word
+            return ('NAME_ERR', ERR_NAME)
+
+        if tok == 'PUNCT' and val == '(':
+            self.next()
+            inner = self.expr_comp()
+            if self.peek() == ('PUNCT', ':'):
+                self.next()
+                right_inner = self.expr_comp()
+                inner = ('RANGE', inner, right_inner)
+            tok_close, val_close = self.peek()
+            if tok_close != 'PUNCT' or val_close != ')':
+                raise ValueError("Unclosed parenthesis")
+            self.next()
+            return ('PAREN', inner)
+
+        raise ValueError(f"Unexpected token: {tok} {val}")
+
+print("Parser module loaded.")
+EOF
+python3 /tmp/parse_ast.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+Parser module loaded.
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 48, $0.00):
+```
+cat << 'EOF' > /tmp/test_parse_cases.py
+from parse_ast import tokenize, Parser
+
+cases = [
+    ("=A1+A2*2", True),
+    ("=(A1+A2)*2", True),
+    ("=-3^2", True),
+    ("=2^3^2", True),
+    ("=2^-2", True),
+    ("=A1&\" \"&\"there\"", True),
+    ("=SUM(A1:A3)", True),
+    ("=1<2<3", True),
+    ("=1 2", False),
+    ("=SUM(1,,2)", False),
+    ("=$A", False),
+    ("=A$$1", False),
+    ("=$5", False),
+    ("=AA1", True), # REF error
+    ("=A100", True), # REF error
+    ("=foo", True), # NAME error
+    ("=BOGUS(1)", True), # CALL bogus
+    ("=A1:B2+1", True), # RANGE in expr -> VALUE error at runtime
+    ("=Y1:AA2", True), # RANGE with corner outside A1-Z99 -> REF error
+]
+
+for formula, should_parse in cases:
+    text = formula[1:]
+    try:
+        tokens = tokenize(text)
+        p = Parser(tokens)
+        ast = p.parse()
+        if not should_parse:
+            print(f"FAILED (should fail parse): {formula} -> {ast}")
+        else:
+            print(f"OK: {formula} -> {ast}")
+    except Exception as e:
+        if should_parse:
+            print(f"FAILED (should succeed parse): {formula} -> {e}")
+        else:
+            print(f"OK (expected parse error): {formula} -> {e}")
+EOF
+python3 /tmp/test_parse_cases.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+Parser module loaded.
+OK: =A1+A2*2 -> ('BINOP', '+', ('CELL_REF', 1, 1), ('BINOP', '*', ('CELL_REF', 
+1, 2), ('LIT_NUM', 2.0)))
+OK: =(A1+A2)*2 -> ('BINOP', '*', ('PAREN', ('BINOP', '+', ('CELL_REF', 1, 1), 
+('CELL_REF', 1, 2))), ('LIT_NUM', 2.0))
+OK: =-3^2 -> ('BINOP', '^', ('UNARY', '-', ('LIT_NUM', 3.0)), ('LIT_NUM', 2.0))
+OK: =2^3^2 -> ('BINOP', '^', ('BINOP', '^', ('LIT_NUM', 2.0), ('LIT_NUM', 3.0)),
+('LIT_NUM', 2.0))
+OK: =2^-2 -> ('BINOP', '^', ('LIT_NUM', 2.0), ('UNARY', '-', ('LIT_NUM', 2.0)))
+OK: =A1&" "&"there" -> ('BINOP', '&', ('BINOP', '&', ('CELL_REF', 1, 1), 
+('LIT_STR', ' ')), ('LIT_STR', 'there'))
+OK: =SUM(A1:A3) -> ('CALL', 'SUM', [('RANGE', ('CELL_REF', 1, 1), ('CELL_REF', 
+1, 3))])
+OK: =1<2<3 -> ('BINOP', '<', ('BINOP', '<', ('LIT_NUM', 1.0), ('LIT_NUM', 2.0)),
+('LIT_NUM', 3.0))
+OK (expected parse error): =1 2 -> Unconsumed tokens: [('NUM', '2')]
+OK (expected parse error): =SUM(1,,2) -> Unexpected token: PUNCT ,
+OK (expected parse error): =$A -> Invalid reference syntax: $A
+OK (expected parse error): =A$$1 -> Invalid reference syntax: A$$1
+OK (expected parse error): =$5 -> Invalid reference syntax: $5
+OK: =AA1 -> ('REF_ERR', CellError(#REF!))
+OK: =A100 -> ('REF_ERR', CellError(#REF!))
+FAILED (should succeed parse): =foo -> Invalid reference syntax: foo
+OK: =BOGUS(1) -> ('CALL', 'BOGUS', [('LIT_NUM', 1.0)])
+OK: =A1:B2+1 -> ('BINOP', '+', ('RANGE', ('CELL_REF', 1, 1), ('CELL_REF', 2, 
+2)), ('LIT_NUM', 1.0))
+OK: =Y1:AA2 -> ('RANGE', ('CELL_REF', 25, 1), ('REF_ERR', CellError(#REF!)))
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 49, $0.00):
+```
+cat << 'EOF' > /tmp/test_parse_name.py
+import re
+
+def parse_cell_name(name):
+    # If there are any characters other than letters and digits (and '$'), or 
+misplaced '$'
+    # Valid syntax pattern: optional '$', 1 or more letters, optional '$', 1 or 
+more digits
+    # If it contains '$' but doesn't match this, it's a PARSE error
+    if '$' in name:
+        m = 
+re.match(r'^\$([A-Za-z]+)\$([0-9]+)$|^\$([A-Za-z]+)([0-9]+)$|^([A-Za-z]+)\$([0-9
+]+)$', name)
+        if not m:
+            return 'PARSE_ERR'
+        col_str = (m.group(1) or m.group(3) or m.group(5)).upper()
+        row_str = m.group(2) or m.group(4) or m.group(6)
+    else:
+        # No '$': check if letter+digits
+        m = re.match(r'^([A-Za-z]+)([0-9]+)$', name)
+        if not m:
+            # Not a cell reference pattern at all (e.g. 'foo') -> unknown name!
+            return 'NAME_ERR'
+        col_str = m.group(1).upper()
+        row_str = m.group(2)
+        
+    # Check if within A-Z and 1-99
+    if len(col_str) == 1 and 'A' <= col_str <= 'Z':
+        col = ord(col_str) - ord('A') + 1
+    else:
+        return 'REF_ERR'
+        
+    if row_str.startswith('0') or not (1 <= int(row_str) <= 99):
+        return 'REF_ERR'
+        
+    return (col, row_str)
+
+for s in ['A1', '$B$7', 'b7', 'AA1', 'A100', 'A0', 'foo', '=$A', 'A$$1', '$5']:
+    print(s, '->', parse_cell_name(s))
+EOF
+python3 /tmp/test_parse_name.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+A1 -> (1, '1')
+$B$7 -> (2, '7')
+b7 -> (2, '7')
+AA1 -> REF_ERR
+A100 -> REF_ERR
+A0 -> REF_ERR
+foo -> NAME_ERR
+=$A -> PARSE_ERR
+A$$1 -> PARSE_ERR
+$5 -> PARSE_ERR
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 50, $0.00):
+```
+cat << 'EOF' > /tmp/test_corner.py
+import re
+
+def parse_cell_name(name):
+    if '$' in name:
+        m = 
+re.match(r'^\$([A-Za-z]+)\$([0-9]+)$|^\$([A-Za-z]+)([0-9]+)$|^([A-Za-z]+)\$([0-9
+]+)$', name)
+        if not m:
+            return 'PARSE_ERR'
+        col_str = (m.group(1) or m.group(3) or m.group(5)).upper()
+        row_str = m.group(2) or m.group(4) or m.group(6)
+    else:
+        m = re.match(r'^([A-Za-z]+)([0-9]+)$', name)
+        if not m:
+            return 'NAME_ERR'
+        col_str = m.group(1).upper()
+        row_str = m.group(2)
+        
+    if len(col_str) == 1 and 'A' <= col_str <= 'Z':
+        col = ord(col_str) - ord('A') + 1
+    else:
+        return 'REF_ERR'
+        
+    if row_str.startswith('0') or not (1 <= int(row_str) <= 99):
+        return 'REF_ERR'
+        
+    return (col, int(row_str))
+
+print("AA2 corner:", parse_cell_name("AA2"))
+print("1 corner:", parse_cell_name("1"))
+EOF
+python3 /tmp/test_corner.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+AA2 corner: REF_ERR
+1 corner: NAME_ERR
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 51, $0.00):
+```
+cat << 'EOF' > /tmp/collect_refs.py
+def collect_cell_references(ast, refs):
+    # Recursively traverse AST and add valid cell names (like "A1") to refs set
+    if ast is None:
+        return
+    nodetype = ast[0]
+    if nodetype == 'CELL_REF':
+        col, row = ast[1], ast[2]
+        cell_name = f"{chr(ord('A') + col - 1)}{row}"
+        refs.add(cell_name)
+    elif nodetype == 'RANGE':
+        c1, c2 = ast[1], ast[2]
+        # c1 and c2 are corners
+        if c1[0] == 'CELL_REF' and c2[0] == 'CELL_REF':
+            col1, row1 = c1[1], c1[2]
+            col2, row2 = c2[1], c2[2]
+            min_col, max_col = min(col1, col2), max(col1, col2)
+            min_row, max_row = min(row1, row2), max(row1, row2)
+            for r in range(min_row, max_row + 1):
+                for c in range(min_col, max_col + 1):
+                    refs.add(f"{chr(ord('A') + c - 1)}{r}")
+        else:
+            collect_cell_references(c1, refs)
+            collect_cell_references(c2, refs)
+    elif nodetype in ('BINOP',):
+        collect_cell_references(ast[2], refs)
+        collect_cell_references(ast[3], refs)
+    elif nodetype in ('UNARY', 'PAREN'):
+        collect_cell_references(ast[2] if nodetype == 'UNARY' else ast[1], refs)
+    elif nodetype == 'CALL':
+        for arg in ast[2]:
+            collect_cell_references(arg, refs)
+
+EOF
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 52, $0.00):
+```
+cat << 'EOF' > /tmp/test_vlookup.py
+# VLOOKUP test logic
+def vlookup(key, table_matrix, col_idx, approx=True):
+    # col_idx is 1-based
+    # table_matrix is list of rows, each row is list of cell values
+    num_cols = len(table_matrix[0]) if table_matrix else 0
+    if col_idx < 1:
+        return "#VALUE!"
+    if col_idx > num_cols:
+        return "#REF!"
+    
+    # filter rows where first column value has the same type as key
+    # Only first-column values of the same type as key take part
+    target_row = None
+    if not approx: # Exact
+        for row in table_matrix:
+            c0 = row[0]
+            if type(c0) is type(key):
+                if c0 == key:
+                    target_row = row
+                    break
+    else: # Approximate
+        best_val = None
+        for row in table_matrix:
+            c0 = row[0]
+            if type(c0) is type(key):
+                if c0 <= key:
+                    if best_val is None or c0 >= best_val:
+                        best_val = c0
+                        target_row = row
+    if target_row is None:
+        return "#N/A"
+    ans = target_row[col_idx - 1]
+    if ans is None:
+        return 0
+    return ans
+
+table = [
+    [1, "low"],
+    [5, "mid"],
+    [10, "high"]
+]
+print(vlookup(5, table, 2, False)) # mid
+print(vlookup(7, table, 2, True))  # mid
+print(vlookup(0, table, 2, True))  # #N/A
+EOF
+python3 /tmp/test_vlookup.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+mid
+mid
+#N/A
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 53, $0.00):
+```
+cat << 'EOF' > /tmp/test_vlookup_types.py
+table = [
+    [5.0, "five_float"],
+    [5, "five_int"],
+]
+# If key is 5.0 (all numbers in our engine are float)
+# In python isinstance(5, (int, float)) is True.
+EOF
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 54, $0.00):
+```
+python3 -c "
+import json
+print(json.dumps([1, 1.0, 1.5, True, False, 'abc', {'error': '#DIV/0!'}]))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+[1, 1.0, 1.5, true, false, "abc", {"error": "#DIV/0!"}]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 55, $0.00):
+```
+cat << 'EOF' > /tmp/test_engine.py
+# Full engine implementation prototype
+import sys
+import re
+import math
+import json
+import decimal
+from decimal import Decimal, ROUND_HALF_UP
+
+# Everything needed for spreadsheet
+EOF
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 56, $0.00):
+```
+cat << 'EOF' > /app/sheet.py
+import sys
+import re
+import math
+import json
+import decimal
+from decimal import Decimal, ROUND_HALF_UP
+
+NUMBER_REGEX = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$')
+
+class CellError:
+    def __init__(self, msg):
+        self.msg = msg
+    def __repr__(self):
+        return f"CellError({self.msg})"
+    def to_json(self):
+        return {"error": self.msg}
+
+ERR_DIV0 = CellError("#DIV/0!")
+ERR_VALUE = CellError("#VALUE!")
+ERR_REF = CellError("#REF!")
+ERR_NAME = CellError("#NAME?")
+ERR_NUM = CellError("#NUM!")
+ERR_PARSE = CellError("#PARSE!")
+ERR_NA = CellError("#N/A")
+ERR_CYCLE = CellError("#CYCLE!")
+
+KNOWN_FUNCTIONS = {
+    'SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNT', 'COUNTA',
+    'IF', 'AND', 'OR', 'NOT', 'ROUND', 'ABS', 'LEN',
+    'CONCAT', 'IFERROR', 'COUNTIF', 'SUMIF', 'AVERAGEIF',
+    'VLOOKUP', 'LEFT', 'RIGHT', 'MID', 'UPPER', 'LOWER',
+    'TRIM', 'SUBSTITUTE'
+}
+
+def parse_raw_number(s):
+    s_strip = s.strip()
+    if not NUMBER_REGEX.match(s_strip):
+        return None
+    try:
+        val = float(s_strip)
+        if math.isinf(val):
+            return ERR_NUM
+        return val
+    except OverflowError:
+        return ERR_NUM
+
+def parse_cell_name(name):
+    if '$' in name:
+        m = 
+re.match(r'^\$([A-Za-z]+)\$([0-9]+)$|^\$([A-Za-z]+)([0-9]+)$|^([A-Za-z]+)\$([0-9
+]+)$', name)
+        if not m:
+            return 'PARSE_ERR'
+        col_str = (m.group(1) or m.group(3) or m.group(5)).upper()
+        row_str = m.group(2) or m.group(4) or m.group(6)
+    else:
+        m = re.match(r'^([A-Za-z]+)([0-9]+)$', name)
+        if not m:
+            return 'NAME_ERR'
+        col_str = m.group(1).upper()
+        row_str = m.group(2)
+
+    if len(col_str) == 1 and 'A' <= col_str <= 'Z':
+        col = ord(col_str) - ord('A') + 1
+    else:
+        return 'REF_ERR'
+
+    if row_str.startswith('0') or not (1 <= int(row_str) <= 99):
+        return 'REF_ERR'
+
+    return (col, int(row_str))
+
+def tokenize(s):
+    tokens = []
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        ch = s[pos]
+        if ch == '"':
+            end = pos + 1
+            while end < n:
+                if s[end] == '"':
+                    if end + 1 < n and s[end+1] == '"':
+                        end += 2
+                    else:
+                        end += 1
+                        break
+                else:
+                    end += 1
+            else:
+                tokens.append(('ERR', s[pos:]))
+                break
+            tokens.append(('STR', s[pos:end]))
+            pos = end
+            continue
+
+        if s[pos:pos+2] in ('<=', '>=', '<>'):
+            tokens.append(('COMP', s[pos:pos+2]))
+            pos += 2
+            continue
+        if ch in ('<', '>', '='):
+            tokens.append(('COMP', ch))
+            pos += 1
+            continue
+        if ch in ('&', '+', '-', '*', '/', '^', '(', ')', ',', ':'):
+            tokens.append(('PUNCT', ch))
+            pos += 1
+            continue
+
+        if ch.isdigit() or (ch == '.' and pos + 1 < n and s[pos+1].isdigit()):
+            start = pos
+            has_dot = False
+            if s[pos] == '.':
+                has_dot = True
+                pos += 1
+            while pos < n and s[pos].isdigit():
+                pos += 1
+            if not has_dot and pos < n and s[pos] == '.':
+                has_dot = True
+                pos += 1
+                while pos < n and s[pos].isdigit():
+                    pos += 1
+            if pos < n and s[pos] in ('e', 'E'):
+                e_pos = pos
+                pos += 1
+                if pos < n and s[pos] in ('+', '-'):
+                    pos += 1
+                if pos < n and s[pos].isdigit():
+                    while pos < n and s[pos].isdigit():
+                        pos += 1
+                else:
+                    pos = e_pos
+            if pos < n and (s[pos].isalpha() or s[pos] in ('_', '$', '.')):
+                while pos < n and not s[pos].isspace() and s[pos] not in ('&', 
+'+', '-', '*', '/', '^', '(', ')', ',', ':', '<', '>', '='):
+                    pos += 1
+                tokens.append(('ERR', s[start:pos]))
+            else:
+                tokens.append(('NUM', s[start:pos]))
+            continue
+
+        if ch == '$' or ch.isalpha() or ch == '_':
+            start = pos
+            while pos < n and (s[pos].isalnum() or s[pos] in ('_', '$')):
+                pos += 1
+            tokens.append(('NAME', s[start:pos]))
+            continue
+
+        tokens.append(('ERR', ch))
+        pos += 1
+    return tokens
+
+class Parser:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self):
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos]
+        return (None, None)
+
+    def next(self):
+        tok = self.peek()
+        self.pos += 1
+        return tok
+
+    def parse(self):
+        if not self.tokens:
+            raise ValueError("Empty formula")
+        ast = self.expr_comp()
+        if self.pos < len(self.tokens):
+            raise ValueError(f"Unconsumed tokens: {self.tokens[self.pos:]}")
+        return ast
+
+    def expr_comp(self):
+        node = self.expr_concat()
+        while True:
+            tok, val = self.peek()
+            if tok == 'COMP':
+                self.next()
+                right = self.expr_concat()
+                node = ('BINOP', val, node, right)
+            else:
+                break
+        return node
+
+    def expr_concat(self):
+        node = self.expr_add_sub()
+        while True:
+            tok, val = self.peek()
+            if tok == 'PUNCT' and val == '&':
+                self.next()
+                right = self.expr_add_sub()
+                node = ('BINOP', '&', node, right)
+            else:
+                break
+        return node
+
+    def expr_add_sub(self):
+        node = self.expr_mul_div()
+        while True:
+            tok, val = self.peek()
+            if tok == 'PUNCT' and val in ('+', '-'):
+                self.next()
+                right = self.expr_mul_div()
+                node = ('BINOP', val, node, right)
+            else:
+                break
+        return node
+
+    def expr_mul_div(self):
+        node = self.expr_power()
+        while True:
+            tok, val = self.peek()
+            if tok == 'PUNCT' and val in ('*', '/'):
+                self.next()
+                right = self.expr_power()
+                node = ('BINOP', val, node, right)
+            else:
+                break
+        return node
+
+    def expr_power(self):
+        node = self.expr_unary()
+        while True:
+            tok, val = self.peek()
+            if tok == 'PUNCT' and val == '^':
+                self.next()
+                right = self.expr_unary()
+                node = ('BINOP', '^', node, right)
+            else:
+                break
+        return node
+
+    def expr_unary(self):
+        tok, val = self.peek()
+        if tok == 'PUNCT' and val in ('+', '-'):
+            self.next()
+            operand = self.expr_unary()
+            return ('UNARY', val, operand)
+        return self.expr_primary()
+
+    def expr_primary(self):
+        tok, val = self.peek()
+        if tok == 'NUM':
+            self.next()
+            try:
+                num = float(val)
+                if math.isinf(num):
+                    node = ('NUM_ERR', ERR_NUM)
+                else:
+                    node = ('LIT_NUM', num)
+            except OverflowError:
+                node = ('NUM_ERR', ERR_NUM)
+            return self._check_range(node)
+
+        if tok == 'STR':
+            self.next()
+            inner = val[1:-1].replace('""', '"')
+            node = ('LIT_STR', inner)
+            return self._check_range(node)
+
+        if tok == 'NAME':
+            self.next()
+            upper_name = val.upper()
+            if upper_name == 'TRUE':
+                node = ('LIT_BOOL', True)
+                return self._check_range(node)
+            if upper_name == 'FALSE':
+                node = ('LIT_BOOL', False)
+                return self._check_range(node)
+
+            next_tok, next_val = self.peek()
+            if next_tok == 'PUNCT' and next_val == '(':
+                self.next()
+                args = []
+                tok2, val2 = self.peek()
+                if tok2 == 'PUNCT' and val2 == ')':
+                    self.next()
+                else:
+                    while True:
+                        arg_node = self.expr_comp()
+                        args.append(arg_node)
+                        tok_sep, val_sep = self.peek()
+                        if tok_sep == 'PUNCT' and val_sep == ',':
+                            self.next()
+                            continue
+                        elif tok_sep == 'PUNCT' and val_sep == ')':
+                            self.next()
+                            break
+                        else:
+                            raise ValueError(f"Expected ',' or ')' in func 
+args")
+                node = ('CALL', upper_name, args)
+                return self._check_range(node)
+
+            res = parse_cell_name(val)
+            if res == 'PARSE_ERR':
+                raise ValueError(f"Invalid reference syntax: {val}")
+            elif res == 'REF_ERR':
+                node = ('REF_ERR', ERR_REF)
+            elif res == 'NAME_ERR':
+                node = ('NAME_ERR', ERR_NAME)
+            else:
+                node = ('CELL_REF', res[0], res[1])
+
+            return self._check_range(node)
+
+        if tok == 'PUNCT' and val == '(':
+            self.next()
+            inner = self.expr_comp()
+            tok_close, val_close = self.peek()
+            if tok_close != 'PUNCT' or val_close != ')':
+                raise ValueError("Unclosed parenthesis")
+            self.next()
+            node = ('PAREN', inner)
+            return self._check_range(node)
+
+        raise ValueError(f"Unexpected token: {tok} {val}")
+
+    def _check_range(self, left_node):
+        if self.peek() == ('PUNCT', ':'):
+            self.next()
+            right_node = self.expr_primary()
+            return ('RANGE', left_node, right_node)
+        return left_node
+
+def collect_cell_references(ast, refs):
+    if ast is None:
+        return
+    nodetype = ast[0]
+    if nodetype == 'CELL_REF':
+        col, row = ast[1], ast[2]
+        cell_name = f"{chr(ord('A') + col - 1)}{row}"
+        refs.add(cell_name)
+    elif nodetype == 'RANGE':
+        c1, c2 = ast[1], ast[2]
+        if c1[0] == 'CELL_REF' and c2[0] == 'CELL_REF':
+            col1, row1 = c1[1], c1[2]
+            col2, row2 = c2[1], c2[2]
+            min_col, max_col = min(col1, col2), max(col1, col2)
+            min_row, max_row = min(row1, row2), max(row1, row2)
+            for r in range(min_row, max_row + 1):
+                for c in range(min_col, max_col + 1):
+                    refs.add(f"{chr(ord('A') + c - 1)}{r}")
+        else:
+            collect_cell_references(c1, refs)
+            collect_cell_references(c2, refs)
+    elif nodetype == 'BINOP':
+        collect_cell_references(ast[2], refs)
+        collect_cell_references(ast[3], refs)
+    elif nodetype in ('UNARY', 'PAREN'):
+        collect_cell_references(ast[2] if nodetype == 'UNARY' else ast[1], refs)
+    elif nodetype == 'CALL':
+        for arg in ast[2]:
+            collect_cell_references(arg, refs)
+
+def find_cyclic_cells(graph):
+    index = 0
+    indices = {}
+    lowlink = {}
+    stack = []
+    on_stack = set()
+    cyclic = set()
+
+    def strongconnect(v):
+        nonlocal index
+        indices[v] = index
+        lowlink[v] = index
+        index += 1
+        stack.append(v)
+        on_stack.add(v)
+
+        for w in graph.get(v, []):
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+
+        if lowlink[v] == indices[v]:
+            scc = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                scc.append(w)
+                if w == v:
+                    break
+            if len(scc) > 1:
+                cyclic.update(scc)
+            elif len(scc) == 1:
+                node = scc[0]
+                if node in graph.get(node, []):
+                    cyclic.add(node)
+
+    for node in list(graph.keys()):
+        if node not in indices:
+            strongconnect(node)
+
+    return cyclic
+
+# Conversions
+def to_number(v):
+    if isinstance(v, CellError):
+        return v
+    if v is None:
+        return 0.0
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, bool):
+        return 1.0 if v else 0.0
+    if isinstance(v, str):
+        num = parse_raw_number(v)
+        if num is None:
+            return ERR_VALUE
+        if isinstance(num, CellError):
+            return num
+        return num
+    return ERR_VALUE
+
+def to_text(v):
+    if isinstance(v, CellError):
+        return v
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, (int, float)):
+        val = float(v)
+        if abs(val) < 1e15 and val.is_integer():
+            return str(int(val))
+        return repr(val)
+    return ""
+
+def to_boolean(v):
+    if isinstance(v, CellError):
+        return v
+    if v is None:
+        return False
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        return ERR_VALUE
+    return ERR_VALUE
+
+def compare_values(v1, v2):
+    # Empty cell normalization
+    if v1 is None:
+        if isinstance(v2, (int, float)) and not isinstance(v2, bool):
+            v1 = 0.0
+        elif isinstance(v2, str):
+            v1 = ""
+        elif isinstance(v2, bool):
+            v1 = False
+        elif v2 is None:
+            return 0
+    if v2 is None:
+        if isinstance(v1, (int, float)) and not isinstance(v1, bool):
+            v2 = 0.0
+        elif isinstance(v1, str):
+            v2 = ""
+        elif isinstance(v1, bool):
+            v2 = False
+
+    def type_order(x):
+        if isinstance(x, (int, float)) and not isinstance(x, bool):
+            return 1
+        if isinstance(x, str):
+            return 2
+        if isinstance(x, bool):
+            return 3
+        return 0
+
+    t1, t2 = type_order(v1), type_order(v2)
+    if t1 != t2:
+        return -1 if t1 < t2 else 1
+
+    if t1 == 1:
+        f1, f2 = float(v1), float(v2)
+        if f1 < f2:
+            return -1
+        elif f1 > f2:
+            return 1
+        return 0
+    elif t1 == 2:
+        s1, s2 = v1.upper(), v2.upper()
+        if s1 < s2:
+            return -1
+        elif s1 > s2:
+            return 1
+        return 0
+    elif t1 == 3:
+        b1, b2 = int(v1), int(v2)
+        if b1 < b2:
+            return -1
+        elif b1 > b2:
+            return 1
+        return 0
+    return 0
+
+def wildcard_to_regex(pat):
+    res = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        c = pat[i]
+        if c == '~' and i + 1 < n and pat[i+1] in ('*', '?', '~'):
+            res.append(re.escape(pat[i+1]))
+            i += 2
+        elif c == '*':
+            res.append('.*')
+            i += 1
+        elif c == '?':
+            res.append('.')
+            i += 1
+        else:
+            res.append(re.escape(c))
+            i += 1
+    return '^' + ''.join(res) + '$'
+
+def parse_criterion(crit_val):
+    if crit_val is None:
+        return ("=", "")
+    if isinstance(crit_val, bool):
+        return ("=", crit_val)
+    if isinstance(crit_val, (int, float)):
+        return ("=", float(crit_val))
+    if isinstance(crit_val, str):
+        m = re.match(r'^(<=|>=|<>|<|>|=)?(.*)$', crit_val)
+        op = m.group(1) or '='
+        operand_str = m.group(2)
+        if m.group(1) is not None:
+            operand_str = operand_str.lstrip(' ')
+        num = parse_raw_number(operand_str)
+        if isinstance(num, CellError):
+            return (num, None)
+        if num is not None:
+            return (op, num)
+        op_strip = operand_str.strip().upper()
+        if op_strip == 'TRUE':
+            return (op, True)
+        if op_strip == 'FALSE':
+            return (op, False)
+        return (op, operand_str)
+    return ("=", crit_val)
+
+def check_criterion_match(cell_val, op, operand):
+    if isinstance(cell_val, CellError):
+        return False
+
+    def matches_eq(cv, opnd):
+        if opnd == "":
+            return cv is None or cv == ""
+        if isinstance(opnd, float):
+            if isinstance(cv, (int, float)) and not isinstance(cv, bool):
+                return float(cv) == opnd
+            if isinstance(cv, str):
+                num = parse_raw_number(cv)
+                if num is not None and not isinstance(num, CellError):
+                    return num == opnd
+            return False
+        if isinstance(opnd, bool):
+            return isinstance(cv, bool) and cv == opnd
+        if isinstance(opnd, str):
+            if not isinstance(cv, str):
+                return False
+            rx = wildcard_to_regex(opnd)
+            return bool(re.match(rx, cv, re.IGNORECASE))
+        return False
+
+    if op == '<>':
+        return not matches_eq(cell_val, operand)
+
+    if op == '=':
+        return matches_eq(cell_val, operand)
+
+    # op is <, <=, >, >=
+    if operand == "":
+        return False
+    if isinstance(operand, float):
+        cv_num = None
+        if isinstance(cell_val, (int, float)) and not isinstance(cell_val, 
+bool):
+            cv_num = float(cell_val)
+        elif isinstance(cell_val, str):
+            num = parse_raw_number(cell_val)
+            if num is not None and not isinstance(num, CellError):
+                cv_num = num
+        if cv_num is None:
+            return False
+        if op == '<':
+            return cv_num < operand
+        elif op == '<=':
+            return cv_num <= operand
+        elif op == '>':
+            return cv_num > operand
+        elif op == '>=':
+            return cv_num >= operand
+        return False
+    if isinstance(operand, bool):
+        return False
+    if isinstance(operand, str):
+        if not isinstance(cell_val, str):
+            return False
+        s1, s2 = cell_val.upper(), operand.upper()
+        if op == '<':
+            return s1 < s2
+        elif op == '<=':
+            return s1 <= s2
+        elif op == '>':
+            return s1 > s2
+        elif op == '>=':
+            return s1 >= s2
+        return False
+
+    return False
+
+def round_excel(x, n):
+    n_int = int(n)
+    s = repr(x)
+    with decimal.localcontext() as ctx:
+        ctx.prec = 1000
+        ctx.Emin = -10000
+        ctx.Emax = 10000
+        d = Decimal(s)
+        exp_str = '1e' + str(-n_int)
+        target = Decimal(exp_str)
+        res = d.quantize(target, rounding=ROUND_HALF_UP)
+        return float(res)
+
+def substitute_excel(text, old, new, k=None):
+    if old == "":
+        return text
+    if k is not None:
+        if k < 1:
+            return ERR_VALUE
+        start = 0
+        count = 0
+        found_idx = -1
+        while True:
+            idx = text.find(old, start)
+            if idx == -1:
+                break
+            count += 1
+            if count == k:
+                found_idx = idx
+                break
+            start = idx + len(old)
+        if found_idx == -1:
+            return text
+        return text[:found_idx] + new + text[found_idx + len(old):]
+    else:
+        return text.replace(old, new)
+
+# Engine
+class SpreadsheetEngine:
+    def __init__(self, raw_cells):
+        self.raw_cells = raw_cells
+        self.computed_cells = {}
+        self.ast_cells = {}
+        self.graph = {}
+        self.cyclic_cells = set()
+        self.eval_stack = set()
+
+    def run(self):
+        # 1. Parse all cells
+        for cell_name, raw_val in self.raw_cells.items():
+            if raw_val.startswith('='):
+                formula_text = raw_val[1:]
+                try:
+                    tokens = tokenize(formula_text)
+                    p = Parser(tokens)
+                    ast = p.parse()
+                    self.ast_cells[cell_name] = ast
+                    refs = set()
+                    collect_cell_references(ast, refs)
+                    self.graph[cell_name] = refs
+                except Exception:
+                    self.computed_cells[cell_name] = ERR_PARSE
+            else:
+                self.computed_cells[cell_name] = 
+self.evaluate_non_formula(raw_val)
+
+        # 2. Cycle detection
+        self.cyclic_cells = find_cyclic_cells(self.graph)
+        for cell_name in self.cyclic_cells:
+            self.computed_cells[cell_name] = ERR_CYCLE
+
+        # 3. Evaluate formula cells
+        for cell_name in self.raw_cells:
+            self.get_cell_value(cell_name)
+
+        # 4. Format results
+        output = {}
+        for cell_name in self.raw_cells:
+            val = self.computed_cells.get(cell_name)
+            if isinstance(val, CellError):
+                output[cell_name] = val.to_json()
+            elif isinstance(val, bool):
+                output[cell_name] = val
+            elif isinstance(val, (int, float)):
+                if isinstance(val, float) and val.is_integer():
+                    output[cell_name] = int(val)
+                else:
+                    output[cell_name] = val
+            elif isinstance(val, str):
+                output[cell_name] = val
+            elif val is None:
+                output[cell_name] = 0
+            else:
+                output[cell_name] = val
+        return output
+
+    def evaluate_non_formula(self, s):
+        val_strip = s.strip()
+        num = parse_raw_number(s)
+        if num is not None:
+            return num
+        upper = val_strip.upper()
+        if upper == 'TRUE':
+            return True
+        if upper == 'FALSE':
+            return False
+        if s.startswith("'"):
+            return s[1:]
+        return s
+
+    def get_cell_value(self, cell_name):
+        if cell_name in self.computed_cells:
+            return self.computed_cells[cell_name]
+
+        if cell_name not in self.raw_cells:
+            return None # empty cell
+
+        ast = self.ast_cells.get(cell_name)
+        if ast is None:
+            return self.computed_cells[cell_name]
+
+        res = self.eval_ast(ast, is_root=True)
+        if res is None:
+            res = 0.0
+        self.computed_cells[cell_name] = res
+        return res
+
+    def get_cell_value_raw(self, col, row):
+        cell_name = f"{chr(ord('A') + col - 1)}{row}"
+        return self.get_cell_value(cell_name)
+
+    def is_reference_arg(self, ast):
+        while ast[0] == 'PAREN':
+            ast = ast[1]
+        return ast[0] in ('CELL_REF', 'RANGE')
+
+    def unwrap_reference(self, ast):
+        while ast[0] == 'PAREN':
+            ast = ast[1]
+        if ast[0] == 'CELL_REF':
+            c, r = ast[1], ast[2]
+            val = self.get_cell_value_raw(c, r)
+            return [val], 1, 1, [[val]]
+        elif ast[0] == 'RANGE':
+            c1, c2 = ast[1], ast[2]
+            while c1[0] == 'PAREN':
+                c1 = c1[1]
+            while c2[0] == 'PAREN':
+                c2 = c2[1]
+            if c1[0] != 'CELL_REF' or c2[0] != 'CELL_REF':
+                return ERR_REF, 0, 0, []
+            col1, row1 = c1[1], c1[2]
+            col2, row2 = c2[1], c2[2]
+            min_col, max_col = min(col1, col2), max(col1, col2)
+            min_row, max_row = min(row1, row2), max(row1, row2)
+            num_rows = max_row - min_row + 1
+            num_cols = max_col - min_col + 1
+            flat_vals = []
+            grid = []
+            for r in range(min_row, max_row + 1):
+                row_vals = []
+                for c in range(min_col, max_col + 1):
+                    val = self.get_cell_value_raw(c, r)
+                    flat_vals.append(val)
+                    row_vals.append(val)
+                grid.append(row_vals)
+            return flat_vals, num_rows, num_cols, grid
+        return None, 0, 0, []
+
+    def eval_ast(self, ast, is_root=False):
+        nodetype = ast[0]
+
+        if nodetype == 'LIT_NUM':
+            return ast[1]
+        if nodetype == 'LIT_STR':
+            return ast[1]
+        if nodetype == 'LIT_BOOL':
+            return ast[1]
+        if nodetype == 'REF_ERR':
+            return ERR_REF
+        if nodetype == 'NAME_ERR':
+            return ERR_NAME
+        if nodetype == 'NUM_ERR':
+            return ERR_NUM
+
+        if nodetype == 'CELL_REF':
+            c, r = ast[1], ast[2]
+            val = self.get_cell_value_raw(c, r)
+            if is_root and val is None:
+                return 0.0
+            return val
+
+        if nodetype == 'RANGE':
+            return ERR_VALUE
+
+        if nodetype == 'PAREN':
+            inner = ast[1]
+            if inner[0] == 'RANGE':
+                return ERR_VALUE
+            return self.eval_ast(inner, is_root=is_root)
+
+        if nodetype == 'UNARY':
+            op, operand_node = ast[1], ast[2]
+            v = self.eval_ast(operand_node)
+            if isinstance(v, CellError):
+                return v
+            v_num = to_number(v)
+            if isinstance(v_num, CellError):
+                return v_num
+            return -v_num if op == '-' else v_num
+
+        if nodetype == 'BINOP':
+            op, left_node, right_node = ast[1], ast[2], ast[3]
+
+            if op == '&':
+                v1 = self.eval_ast(left_node)
+                if isinstance(v1, CellError):
+                    return v1
+                s1 = to_text(v1)
+                if isinstance(s1, CellError):
+                    return s1
+
+                v2 = self.eval_ast(right_node)
+                if isinstance(v2, CellError):
+                    return v2
+                s2 = to_text(v2)
+                if isinstance(s2, CellError):
+                    return s2
+
+                return s1 + s2
+
+            if op in ('=', '<>', '<', '<=', '>', '>='):
+                v1 = self.eval_ast(left_node)
+                if isinstance(v1, CellError):
+                    return v1
+                v2 = self.eval_ast(right_node)
+                if isinstance(v2, CellError):
+                    return v2
+
+                cmp_res = compare_values(v1, v2)
+                if op == '=':
+                    return cmp_res == 0
+                elif op == '<>':
+                    return cmp_res != 0
+                elif op == '<':
+                    return cmp_res < 0
+                elif op == '<=':
+                    return cmp_res <= 0
+                elif op == '>':
+                    return cmp_res > 0
+                elif op == '>=':
+                    return cmp_res >= 0
+
+            # Arithmetic operators: + - * / ^
+            v1 = self.eval_ast(left_node)
+            if isinstance(v1, CellError):
+                return v1
+            n1 = to_number(v1)
+            if isinstance(n1, CellError):
+                return n1
+
+            v2 = self.eval_ast(right_node)
+            if isinstance(v2, CellError):
+                return v2
+            n2 = to_number(v2)
+            if isinstance(n2, CellError):
+                return n2
+
+            try:
+                if op == '+':
+                    res = n1 + n2
+                elif op == '-':
+                    res = n1 - n2
+                elif op == '*':
+                    res = n1 * n2
+                elif op == '/':
+                    if n2 == 0.0:
+                        return ERR_DIV0
+                    res = n1 / n2
+                elif op == '^':
+                    if n1 == 0.0 and n2 < 0.0:
+                        return ERR_NUM
+                    if n1 < 0.0 and not n2.is_integer():
+                        return ERR_NUM
+                    res = n1 ** n2
+
+                if math.isinf(res) or math.isnan(res):
+                    return ERR_NUM
+                return res
+            except OverflowError:
+                return ERR_NUM
+            except ZeroDivisionError:
+                return ERR_DIV0
+
+        if nodetype == 'CALL':
+            fname, args = ast[1], ast[2]
+            return self.eval_call(fname, args)
+
+        return ERR_VALUE
+
+    def eval_call(self, fname, args):
+        if fname not in KNOWN_FUNCTIONS:
+            return ERR_NAME
+
+        # Special functions
+        if fname == 'IF':
+            if len(args) not in (2, 3):
+                return ERR_VALUE
+            cond_val = self.eval_ast(args[0])
+            if isinstance(cond_val, CellError):
+                return cond_val
+            cond_b = to_boolean(cond_val)
+            if isinstance(cond_b, CellError):
+                return cond_b
+            if cond_b:
+                return self.eval_ast(args[1])
+            else:
+                if len(args) == 3:
+                    return self.eval_ast(args[2])
+                return False
+
+        if fname == 'IFERROR':
+            if len(args) != 2:
+                return ERR_VALUE
+            x = self.eval_ast(args[0])
+            if isinstance(x, CellError):
+                return self.eval_ast(args[1])
+            return x
+
+        # Functions where errors are ignored or counted specially: COUNT, COUNTA
+        if fname == 'COUNT':
+            if len(args) < 1:
+                return ERR_VALUE
+            count = 0
+            for arg_ast in args:
+                if self.is_reference_arg(arg_ast):
+                    vals, _, _, _ = self.unwrap_reference(arg_ast)
+                    if isinstance(vals, CellError):
+                        return vals
+                    for v in vals:
+                        if isinstance(v, (int, float)) and not isinstance(v, 
+bool):
+                            count += 1
+                else:
+                    v = self.eval_ast(arg_ast)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        count += 1
+                    elif isinstance(v, str):
+                        num = parse_raw_number(v)
+                        if num is not None and not isinstance(num, CellError):
+                            count += 1
+                    elif isinstance(v, bool):
+                        count += 1
+            return float(count)
+
+        if fname == 'COUNTA':
+            if len(args) < 1:
+                return ERR_VALUE
+            count = 0
+            for arg_ast in args:
+                if self.is_reference_arg(arg_ast):
+                    vals, _, _, _ = self.unwrap_reference(arg_ast)
+                    if isinstance(vals, CellError):
+                        return vals
+                    for v in vals:
+                        if v is not None:
+                            count += 1
+                else:
+                    v = self.eval_ast(arg_ast)
+                    if v is not None:
+                        count += 1
+            return float(count)
+
+        # Standard aggregation: SUM, AVERAGE, MIN, MAX
+        if fname in ('SUM', 'AVERAGE', 'MIN', 'MAX'):
+            if len(args) < 1:
+                return ERR_VALUE
+            nums = []
+            for arg_ast in args:
+                if self.is_reference_arg(arg_ast):
+                    vals, _, _, _ = self.unwrap_reference(arg_ast)
+                    if isinstance(vals, CellError):
+                        return vals
+                    for v in vals:
+                        if isinstance(v, CellError):
+                            return v
+                        if isinstance(v, (int, float)) and not isinstance(v, 
+bool):
+                            nums.append(float(v))
+                else:
+                    v = self.eval_ast(arg_ast)
+                    if isinstance(v, CellError):
+                        return v
+                    n = to_number(v)
+                    if isinstance(n, CellError):
+                        return n
+                    nums.append(n)
+
+            if fname == 'SUM':
+                s = 0.0
+                for x in nums:
+                    s += x
+                    if math.isinf(s):
+                        return ERR_NUM
+                return s
+            elif fname == 'AVERAGE':
+                if not nums:
+                    return ERR_DIV0
+                s = 0.0
+                for x in nums:
+                    s += x
+                    if math.isinf(s):
+                        return ERR_NUM
+                return s / len(nums)
+            elif fname == 'MIN':
+                if not nums:
+                    return 0.0
+                return min(nums)
+            elif fname == 'MAX':
+                if not nums:
+                    return 0.0
+                return max(nums)
+
+        # AND, OR
+        if fname in ('AND', 'OR'):
+            if len(args) < 1:
+                return ERR_VALUE
+            bools = []
+            for arg_ast in args:
+                if self.is_reference_arg(arg_ast):
+                    vals, _, _, _ = self.unwrap_reference(arg_ast)
+                    if isinstance(vals, CellError):
+                        return vals
+                    for v in vals:
+                        if isinstance(v, CellError):
+                            return v
+                        if isinstance(v, bool):
+                            bools.append(v)
+                        elif isinstance(v, (int, float)):
+                            bools.append(v != 0.0)
+                else:
+                    v = self.eval_ast(arg_ast)
+                    if isinstance(v, CellError):
+                        return v
+                    b = to_boolean(v)
+                    if isinstance(b, CellError):
+                        return b
+                    bools.append(b)
+
+            if not bools:
+                return ERR_VALUE
+            if fname == 'AND':
+                return all(bools)
+            else:
+                return any(bools)
+
+        # CONCAT
+        if fname == 'CONCAT':
+            if len(args) < 1:
+                return ERR_VALUE
+            parts = []
+            for arg_ast in args:
+                if self.is_reference_arg(arg_ast):
+                    vals, _, _, _ = self.unwrap_reference(arg_ast)
+                    if isinstance(vals, CellError):
+                        return vals
+                    for v in vals:
+                        if isinstance(v, CellError):
+                            return v
+                        s = to_text(v)
+                        if isinstance(s, CellError):
+                            return s
+                        parts.append(s)
+                else:
+                    v = self.eval_ast(arg_ast)
+                    if isinstance(v, CellError):
+                        return v
+                    s = to_text(v)
+                    if isinstance(s, CellError):
+                        return s
+                    parts.append(s)
+            return ''.join(parts)
+
+        # Single value functions: NOT, ROUND, ABS, LEN, LEFT, RIGHT, MID, UPPER,
+LOWER, TRIM, SUBSTITUTE
+        if fname == 'NOT':
+            if len(args) != 1:
+                return ERR_VALUE
+            v = self.eval_ast(args[0])
+            if isinstance(v, CellError):
+                return v
+            b = to_boolean(v)
+            if isinstance(b, CellError):
+                return b
+            return not b
+
+        if fname == 'ROUND':
+            if len(args) != 2:
+                return ERR_VALUE
+            v1 = self.eval_ast(args[0])
+            if isinstance(v1, CellError):
+                return v1
+            x = to_number(v1)
+            if isinstance(x, CellError):
+                return x
+
+            v2 = self.eval_ast(args[1])
+            if isinstance(v2, CellError):
+                return v2
+            n = to_number(v2)
+            if isinstance(n, CellError):
+                return n
+
+            try:
+                return round_excel(x, n)
+            except Exception:
+                return ERR_NUM
+
+        if fname == 'ABS':
+            if len(args) != 1:
+                return ERR_VALUE
+            v = self.eval_ast(args[0])
+            if isinstance(v, CellError):
+                return v
+            x = to_number(v)
+            if isinstance(x, CellError):
+                return x
+            return abs(x)
+
+        if fname == 'LEN':
+            if len(args) != 1:
+                return ERR_VALUE
+            v = self.eval_ast(args[0])
+            if isinstance(v, CellError):
+                return v
+            s = to_text(v)
+            if isinstance(s, CellError):
+                return s
+            return float(len(s))
+
+        if fname in ('LEFT', 'RIGHT'):
+            if len(args) not in (1, 2):
+                return ERR_VALUE
+            v1 = self.eval_ast(args[0])
+            if isinstance(v1, CellError):
+                return v1
+            text = to_text(v1)
+            if isinstance(text, CellError):
+                return text
+
+            k = 1.0
+            if len(args) == 2:
+                v2 = self.eval_ast(args[1])
+                if isinstance(v2, CellError):
+                    return v2
+                k = to_number(v2)
+                if isinstance(k, CellError):
+                    return k
+
+            k_int = int(k)
+            if k_int < 0:
+                return ERR_VALUE
+            if fname == 'LEFT':
+                return text[:k_int]
+            else:
+                return text[len(text)-k_int:] if k_int <= len(text) else text
+
+        if fname == 'MID':
+            if len(args) != 3:
+                return ERR_VALUE
+            v1 = self.eval_ast(args[0])
+            if isinstance(v1, CellError):
+                return v1
+            text = to_text(v1)
+            if isinstance(text, CellError):
+                return text
+
+            v2 = self.eval_ast(args[1])
+            if isinstance(v2, CellError):
+                return v2
+            start = to_number(v2)
+            if isinstance(start, CellError):
+                return start
+
+            v3 = self.eval_ast(args[2])
+            if isinstance(v3, CellError):
+                return v3
+            k = to_number(v3)
+            if isinstance(k, CellError):
+                return k
+
+            start_int = int(start)
+            k_int = int(k)
+            if start_int < 1 or k_int < 0:
+                return ERR_VALUE
+            idx = start_int - 1
+            if idx >= len(text):
+                return ""
+            return text[idx:idx+k_int]
+
+        if fname == 'UPPER':
+            if len(args) != 1:
+                return ERR_VALUE
+            v = self.eval_ast(args[0])
+            if isinstance(v, CellError):
+                return v
+            s = to_text(v)
+            if isinstance(s, CellError):
+                return s
+            return s.upper()
+
+        if fname == 'LOWER':
+            if len(args) != 1:
+                return ERR_VALUE
+            v = self.eval_ast(args[0])
+            if isinstance(v, CellError):
+                return v
+            s = to_text(v)
+            if isinstance(s, CellError):
+                return s
+            return s.lower()
+
+        if fname == 'TRIM':
+            if len(args) != 1:
+                return ERR_VALUE
+            v = self.eval_ast(args[0])
+            if isinstance(v, CellError):
+                return v
+            s = to_text(v)
+            if isinstance(s, CellError):
+                return s
+            words = [w for w in s.split(' ') if w]
+            return ' '.join(words)
+
+        if fname == 'SUBSTITUTE':
+            if len(args) not in (3, 4):
+                return ERR_VALUE
+            v1 = self.eval_ast(args[0])
+            if isinstance(v1, CellError):
+                return v1
+            text = to_text(v1)
+            if isinstance(text, CellError):
+                return text
+
+            v2 = self.eval_ast(args[1])
+            if isinstance(v2, CellError):
+                return v2
+            old = to_text(v2)
+            if isinstance(old, CellError):
+                return old
+
+            v3 = self.eval_ast(args[2])
+            if isinstance(v3, CellError):
+                return v3
+            new = to_text(v3)
+            if isinstance(new, CellError):
+                return new
+
+            k_int = None
+            if len(args) == 4:
+                v4 = self.eval_ast(args[3])
+                if isinstance(v4, CellError):
+                    return v4
+                k_val = to_number(v4)
+                if isinstance(k_val, CellError):
+                    return k_val
+                k_int = int(k_val)
+                if k_int < 1:
+                    return ERR_VALUE
+
+            return substitute_excel(text, old, new, k_int)
+
+        # Criteria functions: COUNTIF, SUMIF, AVERAGEIF
+        if fname in ('COUNTIF', 'SUMIF', 'AVERAGEIF'):
+            if fname == 'COUNTIF' and len(args) != 2:
+                return ERR_VALUE
+            if fname in ('SUMIF', 'AVERAGEIF') and len(args) not in (2, 3):
+                return ERR_VALUE
+
+            # area must be reference argument
+            if not self.is_reference_arg(args[0]):
+                return ERR_VALUE
+            area_vals, a_rows, a_cols, _ = self.unwrap_reference(args[0])
+            if isinstance(area_vals, CellError):
+                return area_vals
+
+            # criterion is single value
+            crit_val = self.eval_ast(args[1])
+            if isinstance(crit_val, CellError):
+                return crit_val
+
+            # sum_area / avg_area if present
+            s_vals = area_vals
+            if len(args) == 3:
+                if not self.is_reference_arg(args[2]):
+                    return ERR_VALUE
+                s_vals, s_rows, s_cols, _ = self.unwrap_reference(args[2])
+                if isinstance(s_vals, CellError):
+                    return s_vals
+                if s_rows != a_rows or s_cols != a_cols:
+                    return ERR_VALUE
+
+            crit_parsed = parse_criterion(crit_val)
+            if isinstance(crit_parsed[0], CellError):
+                return crit_parsed[0]
+            op, operand = crit_parsed
+
+            if fname == 'COUNTIF':
+                count = 0
+                for cv in area_vals:
+                    if check_criterion_match(cv, op, operand):
+                        count += 1
+                return float(count)
+
+            elif fname in ('SUMIF', 'AVERAGEIF'):
+                picked = []
+                for cv, sv in zip(area_vals, s_vals):
+                    if check_criterion_match(cv, op, operand):
+                        if isinstance(sv, CellError):
+                            return sv
+                        if isinstance(sv, (int, float)) and not isinstance(sv, 
+bool):
+                            picked.append(float(sv))
+                if fname == 'SUMIF':
+                    s = 0.0
+                    for x in picked:
+                        s += x
+                        if math.isinf(s):
+                            return ERR_NUM
+                    return s
+                else: # AVERAGEIF
+                    if not picked:
+                        return ERR_DIV0
+                    s = 0.0
+                    for x in picked:
+                        s += x
+                        if math.isinf(s):
+                            return ERR_NUM
+                    return s / len(picked)
+
+        # VLOOKUP(key, table, col, approx)
+        if fname == 'VLOOKUP':
+            if len(args) not in (3, 4):
+                return ERR_VALUE
+
+            key = self.eval_ast(args[0])
+            if isinstance(key, CellError):
+                return key
+            if key is None:
+                key = 0.0
+
+            # table must be a range
+            ast_table = args[1]
+            while ast_table[0] == 'PAREN':
+                ast_table = ast_table[1]
+            if ast_table[0] != 'RANGE':
+                return ERR_VALUE
+            _, t_rows, t_cols, grid = self.unwrap_reference(ast_table)
+            if isinstance(grid, CellError):
+                return grid
+
+            col_val = self.eval_ast(args[2])
+            if isinstance(col_val, CellError):
+                return col_val
+            col_num = to_number(col_val)
+            if isinstance(col_num, CellError):
+                return col_num
+            col_idx = int(col_num)
+
+            approx = True
+            if len(args) == 4:
+                app_val = self.eval_ast(args[3])
+                if isinstance(app_val, CellError):
+                    return app_val
+                app_b = to_boolean(app_val)
+                if isinstance(app_b, CellError):
+                    return app_b
+                approx = app_b
+
+            if col_idx < 1:
+                return ERR_VALUE
+            if col_idx > t_cols:
+                return ERR_REF
+
+            def same_type(v1, v2):
+                if isinstance(v1, (int, float)) and not isinstance(v1, bool):
+                    return isinstance(v2, (int, float)) and not isinstance(v2, 
+bool)
+                if isinstance(v1, str):
+                    return isinstance(v2, str)
+                if isinstance(v1, bool):
+                    return isinstance(v2, bool)
+                return False
+
+            target_row = None
+            if not approx:
+                for row in grid:
+                    c0 = row[0]
+                    if same_type(c0, key):
+                        if compare_values(c0, key) == 0:
+                            target_row = row
+                            break
+            else:
+                best_val = None
+                for row in grid:
+                    c0 = row[0]
+                    if same_type(c0, key):
+                        cmp_key = compare_values(c0, key)
+                        if cmp_key <= 0:
+                            if best_val is None or compare_values(c0, best_val) 
+>= 0:
+                                best_val = c0
+                                target_row = row
+
+            if target_row is None:
+                return ERR_NA
+
+            ans = target_row[col_idx - 1]
+            if ans is None:
+                return 0.0
+            return ans
+
+        return ERR_VALUE
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(1)
+    input_path = sys.argv[1]
+    output_path = sys.argv[2]
+
+    with open(input_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    raw_cells = data.get("cells", {})
+    engine = SpreadsheetEngine(raw_cells)
+    output = engine.run()
+
+    with open(output_path, 'w', encoding='utf-8') as f:
+        json.dump(output, f, indent=2)
+
+if __name__ == '__main__':
+    main()
+EOF
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 57, $0.00):
+```
+cat << 'EOF' > /tmp/run_examples.py
+import os
+import json
+import subprocess
+
+examples_dir = '/app/examples'
+files = sorted(os.listdir(examples_dir))
+input_files = [f for f in files if f.endswith('.input.json')]
+
+all_ok = True
+for inp in input_files:
+    prefix = inp[:-len('.input.json')]
+    exp = prefix + '.expected.json'
+    inp_path = os.path.join(examples_dir, inp)
+    exp_path = os.path.join(examples_dir, exp)
+    out_path = os.path.join('/tmp', prefix + '.out.json')
+
+    cmd = ['python3', '/app/sheet.py', inp_path, out_path]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"ERROR running {inp}: {res.stderr}")
+        all_ok = False
+        continue
+
+    with open(exp_path) as f:
+        expected = json.load(f)
+    with open(out_path) as f:
+        output = json.load(f)
+
+    if expected != output:
+        print(f"DIFF in {prefix}:")
+        print(f"Expected: {json.dumps(expected, indent=2)}")
+        print(f"Got:      {json.dumps(output, indent=2)}")
+        all_ok = False
+    else:
+        print(f"PASS: {prefix}")
+
+if all_ok:
+    print("\nALL EXAMPLES PASSED PERFECTLY!")
+EOF
+python3 /tmp/run_examples.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+PASS: 01_arithmetic
+PASS: 02_literals
+PASS: 03_power_and_unary
+PASS: 04_text
+PASS: 05_comparisons
+PASS: 06_sum_range
+PASS: 07_count
+PASS: 08_if_logic
+PASS: 09_round
+PASS: 10_errors
+PASS: 11_empty_cells
+PASS: 12_cycle
+PASS: 13_criteria
+PASS: 14_lookup
+PASS: 15_text_functions
+
+ALL EXAMPLES PASSED PERFECTLY!
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 58, $0.00):
+```
+cat << 'EOF' > /tmp/test_corner_cases.py
+import json
+import subprocess
+
+def run_sheet(cells):
+    inp = {"cells": cells}
+    with open('/tmp/test_inp.json', 'w') as f:
+        json.dump(inp, f)
+    res = subprocess.run(['python3', '/app/sheet.py', '/tmp/test_inp.json', 
+'/tmp/test_out.json'], capture_output=True, text=True)
+    if res.returncode != 0:
+        print("STDERR:", res.stderr)
+    with open('/tmp/test_out.json') as f:
+        return json.load(f)
+
+# 1. Unary minus vs power
+print("1.", run_sheet({"A1": "=-2^2", "A2": "=2^-1", "A3": "=-(2^2)"}))
+
+# 2. Left-associative power and comparison
+print("2.", run_sheet({"A1": "=2^3^2", "A2": "=1<2<3", "A3": 
+"=999999999999999<1e15"}))
+
+# 3. Type ordering: numbers < text < booleans
+print("3.", run_sheet({"A1": '=1<"a"', "A2": '="z"<FALSE', "A3": '=1="1"'}))
+
+# 4. Empty cell comparisons
+print("4.", run_sheet({"A1": "=B1=0", "A2": '=B1=""', "A3": "=B1=FALSE", "A4": 
+"=B1=B2"}))
+
+# 5. Case-insensitive text comparison
+print("5.", run_sheet({"A1": '="a"="A"', "A2": '="b">"A"'}))
+
+# 6. Propagation order: left to right, first problem wins
+print("6.", run_sheet({"A1": '=1/0+"x"', "A2": '="x"+1/0'}))
+
+# 7. Non-existent cell references and bad ranges
+print("7.", run_sheet({"A1": "=AA1", "A2": "=A100", "A3": "=A0", "A4": 
+"=Y1:AA2", "A5": "=A1:B2+1", "A6": "=$A", "A7": "=A$$1", "A8": "=$5"}))
+
+# 8. ROUND halves away from zero
+print("8.", run_sheet({"A1": "=ROUND(2.5, 0)", "A2": "=ROUND(-2.5, 0)", "A3": 
+"=ROUND(1.005, 2)", "A4": "=ROUND(1234, -2)", "A5": "=ROUND(0.5, 400)", "A6": 
+"=ROUND(123, -400)"}))
+
+# 9. Overflow and #NUM!
+print("9.", run_sheet({"A1": "=10^400", "A2": "=1e308*10", "A3": 
+"=SUM(1e308,1e308)", "A4": "=0^-1", "A5": "=(-2)^0.5", "A6": "1e400"}))
+
+# 10. Self reference and cycle
+print("10.", run_sheet({"A1": "=A1", "A2": "=IFERROR(A1, \"caught\")"}))
+EOF
+python3 /tmp/test_corner_cases.py
+
+```
+
+Tool:
+<returncode>
+0
+<output>
+1. {'A1': 4, 'A2': 0.5, 'A3': -4}
+2. {'A1': 64, 'A2': False, 'A3': True}
+3. {'A1': True, 'A2': True, 'A3': False}
+4. {'A1': True, 'A2': True, 'A3': True, 'A4': True}
+5. {'A1': True, 'A2': True}
+6. {'A1': {'error': '#DIV/0!'}, 'A2': {'error': '#VALUE!'}}
+7. {'A1': {'error': '#REF!'}, 'A2': {'error': '#REF!'}, 'A3': {'error': 
+'#REF!'}, 'A4': {'error': '#VALUE!'}, 'A5': {'error': '#VALUE!'}, 'A6': 
+{'error': '#PARSE!'}, 'A7': {'error': '#PARSE!'}, 'A8': {'error': '#PARSE!'}}
+8. {'A1': 3, 'A2': -3, 'A3': 1.01, 'A4': 1200, 'A5': 0.5, 'A6': 0}
+9. {'A1': {'error': '#NUM!'}, 'A2': {'error': '#NUM!'}, 'A3': {'error': 
+'#NUM!'}, 'A4': {'error': '#NUM!'}, 'A5': {'error': '#NUM!'}, 'A6': {'error': 
+'#NUM!'}}
+10. {'A1': {'error': '#CYCLE!'}, 'A2': 'caught'}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 59, $0.00):
+```
+python3 -c "
+from sheet import SpreadsheetEngine
+engine = SpreadsheetEngine({'A1': '=Y1:AA2'})
+print(engine.run())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+{'A1': {'error': '#VALUE!'}}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 60, $0.00):
+```
+python3 -c "
+from sheet import SpreadsheetEngine
+engine = SpreadsheetEngine({'A1': '=SUM(Y1:AA2)'})
+print(engine.run())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+{'A1': {'error': '#REF!'}}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 61, $0.00):
+```
+python3 -c "
+from sheet import SpreadsheetEngine
+print('A1+0 in SUM:', SpreadsheetEngine({'A1': 'x', 'B1': '=SUM(A1+0)'}).run())
+print('A1 in SUM:', SpreadsheetEngine({'A1': 'x', 'B1': '=SUM(A1)'}).run())
+print('(A1) in SUM:', SpreadsheetEngine({'A1': 'x', 'B1': '=SUM((A1))'}).run())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+A1+0 in SUM: {'A1': 'x', 'B1': {'error': '#VALUE!'}}
+A1 in SUM: {'A1': 'x', 'B1': 0}
+(A1) in SUM: {'A1': 'x', 'B1': 0}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 62, $0.00):
+```
+python3 -c "
+from sheet import SpreadsheetEngine
+print('A1 in AND:', SpreadsheetEngine({'A1': 'x', 'B1': '=AND(A1)'}).run())
+print('\"x\" in AND:', SpreadsheetEngine({'B1': '=AND(\"x\")'}).run())
+print('empty in AND:', SpreadsheetEngine({'B1': '=AND(A1)'}).run())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+A1 in AND: {'A1': 'x', 'B1': {'error': '#VALUE!'}}
+"x" in AND: {'B1': {'error': '#VALUE!'}}
+empty in AND: {'B1': {'error': '#VALUE!'}}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 63, $0.00):
+```
+python3 -c "
+from sheet import SpreadsheetEngine
+print('A1 in CONCAT:', SpreadsheetEngine({'A1': 'hello', 'A2': 'world', 'B1': 
+'=CONCAT(A1:A2)'}).run())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+A1 in CONCAT: {'A1': 'hello', 'A2': 'world', 'B1': 'helloworld'}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 64, $0.00):
+```
+cat << 'EOF' > /tmp/perf_test.py
+import time
+from sheet import SpreadsheetEngine
+
+# 26 cols * 99 rows = 2574 cells
+cells = {}
+for r in range(1, 100):
+    for c in range(1, 27):
+        cname = f"{chr(ord('A') + c - 1)}{r}"
+        if r == 1:
+            cells[cname] = "1"
+        else:
+            prev = f"{chr(ord('A') + c - 1)}{r - 1}"
+            cells[cname] = f"={prev}+1"
+
+start = time.time()
+engine = SpreadsheetEngine(cells)
+out = engine.run()
+end = time.time()
+print(f"Time for 2574 cells: {end - start:.3f}s")
+print("Z99 =", out["Z99"])
+EOF
+python3 /tmp/perf_test.py
+
+```
+
+Tool:
+<returncode>
+1
+<output>
+Traceback (most recent call last):
+  File "/tmp/perf_test.py", line 2, in <module>
+    from sheet import SpreadsheetEngine
+ModuleNotFoundError: No module named 'sheet'
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 65, $0.00):
+```
+PYTHONPATH=/app python3 /tmp/perf_test.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+Time for 2574 cells: 0.019s
+Z99 = 99
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 66, $0.00):
+```
+python3 -c "
+import subprocess
+res = subprocess.run(['python3', '/app/sheet.py', 
+'/app/examples/01_arithmetic.input.json', '/tmp/out.json'], capture_output=True,
+text=True)
+print('Return code:', res.returncode)
+print('Stderr:', res.stderr)
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+Return code: 0
+Stderr: 
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 67, $0.00):
+```
+rm -rf /tmp/*.py /tmp/*.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 68, $0.00):
+```
+ls -la /app
+```
+
+Tool:
+<returncode>
+0
+<output>
+total 64
+drwxr-xr-x 1 root root  4096 Nov 21 18:35 .
+drwxr-xr-x 1 root root  4096 Nov 21 18:24 ..
+drwxr-xr-x 2 root root  4096 Nov 21 18:35 __pycache__
+drwxr-xr-x 2 root root  4096 Nov 20 09:54 examples
+-rw-r--r-- 1 root root 46412 Nov 21 18:35 sheet.py
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 69, $0.00):
+```
+rm -rf /app/__pycache__
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 70, $0.00):
+```
+python3 -c "
+import os, json, subprocess
+
+examples_dir = '/app/examples'
+files = sorted(os.listdir(examples_dir))
+input_files = [f for f in files if f.endswith('.input.json')]
+
+for inp in input_files:
+    prefix = inp[:-len('.input.json')]
+    exp = prefix + '.expected.json'
+    inp_path = os.path.join(examples_dir, inp)
+    exp_path = os.path.join(examples_dir, exp)
+    out_path = '/tmp/out.json'
+
+    subprocess.run(['python3', '/app/sheet.py', inp_path, out_path], check=True)
+    with open(exp_path) as f:
+        expected = json.load(f)
+    with open(out_path) as f:
+        actual = json.load(f)
+    assert expected == actual, f'Mismatch in {prefix}'
+
+print('All 15 examples match expected output.')
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+All 15 examples match expected output.
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 71, $0.00):
+```
+git status 2>/dev/null || true
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 72, $0.00):
+I have implemented the spreadsheet engine in `/app/sheet.py` using only the 
+Python standard library according to all specifications:
+
+1. **Input and Output Parsing:** Reads the input JSON, processes non-formula 
+cells (numbers, booleans, apostrophe-escaped text, text), parses formulas 
+starting with `=`, and formats output values (integers without decimal points 
+where applicable, floats, booleans, strings, and error objects).
+2. **Formula Grammar & Parser:** Implemented a full recursive-descent parser 
+supporting operator precedence (unary operators, power `^`, 
+multiplication/division `*` `/`, addition/subtraction `+` `-`, concatenation 
+`&`, comparisons `= <> < <= > >=`), left-associativity, function calls, ranges 
+(`A1:B3`), and cell references (with optional `$` signs, valid in `A1` to 
+`Z99`).
+3. **Graph & Cycle Detection:** Built a directed dependency graph tracking 
+formula references to existing cells and used Tarjan's SCC algorithm to detect 
+all cells involved in circular references, marking them as `#CYCLE!`.
+4. **Value Conversion & Comparison:** Handled type conversions across numbers, 
+text, and booleans according to section 4 rules, along with cross-type ordering 
+(`numbers < text < booleans`) and case-insensitive text comparisons.
+5. **Function Library:** Implemented all required functions (`SUM`, `AVERAGE`, 
+`MIN`, `MAX`, `COUNT`, `COUNTA`, `IF`, `AND`, `OR`, `NOT`, `ROUND`, `ABS`, 
+`LEN`, `CONCAT`, `IFERROR`, `COUNTIF`, `SUMIF`, `AVERAGEIF`, `VLOOKUP`, `LEFT`, 
+`RIGHT`, `MID`, `UPPER`, `LOWER`, `TRIM`, `SUBSTITUTE`) with proper handling of 
+reference arguments vs. direct arguments, wildcard criteria matching, and error 
+propagation.
+6. **Testing & Performance:** Tested against all example sheets in 
+`/app/examples/` and edge cases (overflows, order of precedence, error 
+precedence, circularity), verifying that sheets with thousands of cells compute 
+in under 0.05 seconds.
+
+Now, issuing the final completion command.
+
+```
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT
+```
+
+Tool:
+<returncode>
+-1
+<output>
+
+<exception_info>
+action was not executed
+
+Exit:
+
+Saved trajectory to '/logs/agent/mini-swe-agent.trajectory.json'
