@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""omr-match: compare an image region with reference symbol templates.
+
+usage: omr-match IMAGE X0 Y0 X1 Y1 [--only NAME[,NAME...]] [--top K] [--pad PX]
+       omr-match --list
+
+Computes the best normalised cross-correlation (a cosine similarity of
+mean-centred pixels, -1..1) between the region and each template in
+/opt/omr-tools/templates, searching small shifts and scales: height
+0.8x-1.25x and, independently, width 0.55x-1.25x (a curled page squeezes
+symbols horizontally near its raised edge).
+Templates are cut from a CLEAN engraving of the same music font; the scan
+is skewed, curled, bled and noisy, so scores are a second opinion, not an
+answer: close scores mean "can't tell", and a good score can still be a
+lookalike (natural vs sharp, dot vs noise). Staff lines are removed from
+both the region and the templates before comparing. The box is padded by
+--pad pixels (default 12, about half a staff space) so every template fits,
+but a match only counts if the template is centred within the box you gave
+(+-25% of its size), so neighbouring symbols are not matched instead.
+Templates that cannot be compared are listed as "not compared".
+
+Templates (omr-match --list): notehead-filled, notehead-hollow, sharp, flat,
+natural, clef-G, clef-F, rest-quarter, rest-eighth, flag-8th, dot, tuplet-3,
+barline-single, barline-double, barline-final, and whole time signatures
+time-N-D (e.g. time-3-4, time-6-8) plus time-C (common) and time-C-cut.
+--only takes names or shell-style patterns, e.g. --only 'time-*' or
+--only sharp,flat,natural. For a time signature, box the whole signature
+(both numbers).
+"""
+
+import argparse
+import fnmatch
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/opt/omr-tools")
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+import omrlib  # noqa: E402
+
+TEMPLATES = Path("/opt/omr-tools/templates")
+
+
+def strip_lines(img: np.ndarray, length: int = 41) -> np.ndarray:
+    """Whiten long thin horizontal strokes (staff lines) in a grey image."""
+    g = np.clip(img, 0, 255).astype(np.uint8)
+    ink = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 15)
+    lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1)))
+    lines = cv2.dilate(lines, np.ones((3, 1), np.uint8))
+    out = g.astype(np.float32)
+    out[lines > 0] = 255.0
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image", nargs="?")
+    ap.add_argument("box", nargs="*", type=int, metavar="X0 Y0 X1 Y1")
+    ap.add_argument("--list", action="store_true", help="list the template names and exit")
+    ap.add_argument("--only")
+    ap.add_argument("--top", type=int, default=6)
+    ap.add_argument("--pad", type=int, default=12)
+    a = ap.parse_args()
+    available = sorted(tp.stem for tp in TEMPLATES.glob("*.png"))
+    if a.list:
+        print("\n".join(available))
+        return 0
+    if a.image is None or len(a.box) != 4:
+        ap.error("need IMAGE X0 Y0 X1 Y1 (or --list)")
+    names = None
+    if a.only:
+        names = set()
+        for pat in a.only.split(","):
+            hit = fnmatch.filter(available, pat.strip())
+            if not hit:
+                print(f"unknown template {pat!r}; available: {', '.join(available)}", file=sys.stderr)
+                return 2
+            names.update(hit)
+
+    gray = omrlib.load_gray(a.image, denoise=False)  # median-filtered below
+    H, W = gray.shape
+    bx0, by0, bx1, by1 = a.box
+    bx0, bx1 = sorted((bx0, bx1))
+    by0, by1 = sorted((by0, by1))
+    x0, y0, x1, y1 = bx0 - a.pad, by0 - a.pad, bx1 + a.pad, by1 + a.pad
+    x0, x1 = sorted((max(0, x0), min(W, x1)))
+    y0, y1 = sorted((max(0, y0), min(H, y1)))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        print("region too small", file=sys.stderr)
+        return 1
+    # strip staff lines on a wider band so the opening sees whole lines
+    gx0, gx1 = max(0, x0 - 60), min(W, x1 + 60)
+    band = strip_lines(cv2.medianBlur(np.clip(gray[y0:y1, gx0:gx1], 0, 255).astype(np.uint8), 3))
+    region = band[:, x0 - gx0: x0 - gx0 + (x1 - x0)]
+    # where the queried box's centre lies inside the region, and how far a
+    # template centre may stray from it
+    ccx, ccy = (bx0 + bx1) / 2 - x0, (by0 + by1) / 2 - y0
+    tolx, toly = max(4.0, 0.25 * (bx1 - bx0)), max(4.0, 0.25 * (by1 - by0))
+    results, skipped = [], []
+    for tp in sorted(TEMPLATES.glob("*.png")):
+        if names and tp.stem not in names:
+            continue
+        t = strip_lines(cv2.imread(str(tp), cv2.IMREAD_GRAYSCALE).astype(np.float32))
+        best, bsize = -1.0, (0, 0)
+        for sy, sx in ((sy, sx) for sy in np.arange(0.8, 1.26, 0.05) for sx in np.arange(0.55, 1.26, 0.05)):
+            if sx > sy * 1.1:  # a curl only ever squeezes width, never stretches it
+                continue
+            th, tw = max(3, round(t.shape[0] * sy)), max(3, round(t.shape[1] * sx))
+            if th > region.shape[0] or tw > region.shape[1]:
+                continue
+            ts = cv2.resize(t, (tw, th), interpolation=cv2.INTER_AREA)
+            if ts.std() < 1e-3:
+                continue
+            r = cv2.matchTemplate(region, ts, cv2.TM_CCOEFF_NORMED)
+            # only offsets that put the template's centre near the box centre
+            oy, ox = np.mgrid[0:r.shape[0], 0:r.shape[1]]
+            ok = (np.abs(ox + tw / 2 - ccx) <= tolx) & (np.abs(oy + th / 2 - ccy) <= toly)
+            if ok.any() and float(r[ok].max()) > best:
+                best, bsize = float(r[ok].max()), (th, tw)
+        if best > -1:
+            results.append((best, tp.stem, bsize))
+        else:
+            skipped.append(tp.stem)
+    print(f"region ({x0},{y0})-({x1},{y1}) incl. {a.pad}px padding; similarity (1 = identical):")
+    results.sort(reverse=True)
+    bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
+
+    def part(size):  # matched template covers well under the box you gave
+        return size[0] < 0.65 * bh or size[1] < 0.65 * bw
+    for sc, nm, size in results[: a.top]:
+        print(f"  {sc:+.3f}  {nm}" + ("   (matched only a small part of your box)" if part(size) else ""))
+    if skipped:
+        print(f"  not compared (template larger than the region even when shrunk): {', '.join(skipped)}")
+    if not results:
+        return 1
+    whole = [(sc, nm) for sc, nm, size in results if not part(size)]
+    if not whole:
+        print("verdict: NONE - only templates much smaller than your box matched (parts of it). "
+              "Box one symbol tightly, or decide from the picture.")
+    elif whole[0][0] < 0.5:
+        print(f"verdict: WEAK - nothing of this size matches well (best {whole[0][1]} {whole[0][0]:.2f} < 0.5); "
+              "this tool cannot identify this region. Decide from the picture and context instead of "
+              "retrying other crops.")
+    elif len(whole) > 1 and whole[0][0] - whole[1][0] < 0.05:
+        print(f"verdict: INCONCLUSIVE - {whole[0][1]} and {whole[1][1]} are within 0.05 ({whole[0][0]:.2f} vs "
+              f"{whole[1][0]:.2f}); this tool cannot tell them apart here. Retrying with other crops or "
+              "scales rarely helps; decide from the picture and context.")
+    else:
+        nxt = f" (next: {whole[1][1]} {whole[1][0]:.2f})" if len(whole) > 1 else ""
+        print(f"verdict: best match {whole[0][1]} {whole[0][0]:.2f}{nxt}. A lookalike can still win "
+              "(natural vs sharp, dot vs speck): check it against the picture.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

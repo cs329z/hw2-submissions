@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""omr-text: OCR (tesseract) on a region of a score image.
+
+usage: omr-text IMAGE [X0 Y0 X1 Y1] [--scale S] [--denoise N] [--psm N] [--raw]
+
+Prints one line per recognised word: confidence (0-100), bounding box in
+ORIGINAL image coordinates, and the text. Before OCR the region is cleaned
+up: uneven lighting flattened, scanner grain removed (median filter of size
+--denoise, default 5; try 3 for small print), binarised, and enlarged by
+--scale (default 2).
+
+  --psm N   tesseract page-segmentation mode (default 6 = a block of text
+            when a region is given, 11 = sparse text for the whole page;
+            7 = exactly one line)
+  --raw     skip all clean-up (OCR the pixels as they are)
+
+This is plain text OCR: it knows nothing about music. Musical symbols in the
+region are often read as junk words, curled or shadowed print is misread,
+hyphenated syllables may be split or merged, and nothing is matched to notes.
+Crop to a single line of text where you can, and check the result against
+the other evidence (homr's segmentation, note positions).
+"""
+
+import argparse
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, "/opt/omr-tools")
+import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
+
+import omrlib  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image")
+    ap.add_argument("box", nargs="*", type=int, metavar="X0 Y0 X1 Y1")
+    ap.add_argument("--scale", type=float, default=2.0)
+    ap.add_argument("--denoise", type=int, default=5)
+    ap.add_argument("--psm", type=int)
+    ap.add_argument("--raw", action="store_true")
+    a = ap.parse_args()
+    if a.box and len(a.box) != 4:
+        print("give either no box or X0 Y0 X1 Y1", file=sys.stderr)
+        return 2
+
+    gray = omrlib.load_gray(a.image, flatten=not a.raw, denoise=False)
+    H, W = gray.shape
+    x0, y0, x1, y1 = a.box if a.box else (0, 0, W, H)
+    x0, x1 = sorted((max(0, x0), min(W, x1)))
+    y0, y1 = sorted((max(0, y0), min(H, y1)))
+    region = np.clip(gray[y0:y1, x0:x1], 0, 255).astype(np.uint8)
+    if not a.raw:
+        import cv2
+
+        k = max(1, a.denoise) | 1
+        region = cv2.medianBlur(region, k) if k > 1 else region
+        region = cv2.adaptiveThreshold(region, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 51, 20)
+        region = cv2.medianBlur(region, 3)
+    crop = Image.fromarray(region)
+    if a.scale != 1:
+        crop = crop.resize((max(1, round(crop.width * a.scale)), max(1, round(crop.height * a.scale))),
+                           Image.LANCZOS)
+    psm = a.psm if a.psm is not None else (6 if a.box else 11)
+    with tempfile.NamedTemporaryFile(suffix=".png") as f:
+        crop.save(f.name)
+        res = subprocess.run(["tesseract", f.name, "-", "--psm", str(psm), "tsv"],
+                             capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stderr.strip(), file=sys.stderr)
+        return 1
+    rows = [r.split("\t") for r in res.stdout.splitlines()[1:]]
+    words = 0
+    print(" conf |   x0    y0    x1    y1 | text")
+    for r in rows:
+        if len(r) < 12 or not r[11].strip():
+            continue
+        left, top, w, h, conf = int(r[6]), int(r[7]), int(r[8]), int(r[9]), float(r[10])
+        bx0, by0 = x0 + left / a.scale, y0 + top / a.scale
+        print(f" {conf:4.0f} | {bx0:5.0f} {by0:5.0f} {bx0 + w / a.scale:5.0f} {by0 + h / a.scale:5.0f} | {r[11]}")
+        words += 1
+    if not words:
+        print(" (no text recognised)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

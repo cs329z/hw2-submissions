@@ -1,0 +1,10 @@
+local s = "the quick brown fox jumps over the lazy dog"
+print(s:find("the"), s:find("the", 2), s:find("the", -8), s:find("cat"))
+print(s:find("q%a+"), s:find("%s"), s:find("o", 1, true), s:find(".", 1, true))
+print(("a.b.c"):find(".", 2, true), ("a+b"):find("+", 1, true), ("a+b"):find("%+"))
+print(s:find("(%a+) (%a+)$"))
+print(("hello"):find(""), ("hello"):find("", 10), ("hello"):find("", 6), ("hello"):find("l*"))
+print(("  trim  "):find("^%s*(.-)%s*$"))
+print(("[tag]"):find("%[(.-)%]"), ("x=1, y=22"):find("(%a)=(%d+)", 4))
+print(("abc"):find("b", -1), ("abc"):find("b", -10), ("abc"):find("c", 100))
+print(string.find("aaa", "a-"), string.find("aaa", "a-$"), string.find("aaab", "a+b"))

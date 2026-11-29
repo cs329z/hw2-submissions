@@ -1,0 +1,224 @@
+.TH MANGLE 2 "2026-11-23" "mangle 2.0" "User Commands"
+.SH NAME
+mangle \- pack and unpack MNG1 container archives
+.SH SYNOPSIS
+.B mangle encode
+.I IN OUT
+.br
+.B mangle decode
+.I IN OUT
+.br
+.B mangle verify
+.RB [ --strict ]
+.I IN
+.br
+.B mangle info
+.I IN
+.br
+.B mangle --version
+.SH DESCRIPTION
+.B mangle
+stores a single file inside a self-describing container archive
+(\(lqMNG1\(rq, format version 2) and recovers it later.
+Archives are conventionally named with a
+.I .mng
+suffix, but
+.B mangle
+never inspects the file name; every decision is made from file contents.
+.PP
+The input is divided into
+.I chunks
+of 1 to 256 bytes each. A chunk is stored either verbatim or, when that is
+strictly smaller, compressed. Archives are written deterministically: encoding
+the same input twice produces byte-identical output, and encoding is
+independent of the file name, of the timestamp, and of the machine.
+.PP
+.SS Chunk compression
+A chunk is compressed by scanning it from left to right and emitting tokens.
+A run of three or more equal bytes becomes a single repeat token covering up
+to 128 of them. Everything else is gathered into literal tokens holding at
+most 128 bytes. A run of two equal bytes therefore becomes literal bytes, not
+a repeat token. Compressed chunks contain no padding and no alignment.
+.PP
+.SS Choice of chunk boundaries
+The writer does not use a fixed chunk size. It picks the boundaries that make
+the resulting archive as small as possible, counting both chunk contents and
+the per-chunk archive overhead. When several segmentations of the input produce
+an archive of minimum size, the writer uses the one with the fewest chunks;
+when those are still tied, it takes the segmentation whose first chunk is
+longest, applying the same rule to the rest of the input.
+.PP
+.B mangle
+only reads and writes named files.
+It does not read standard input and does not write standard output except for
+.BR --version " and " info .
+.SH COMMANDS
+.TP
+.B encode \fIIN\fR \fIOUT\fR
+Read
+.I IN
+and write a container archive to
+.IR OUT ,
+overwriting
+.I OUT
+if it exists.
+The archive must be equivalent to the one this implementation produces for the
+same input: identical length and identical bytes.
+.TP
+.B decode \fIIN\fR \fIOUT\fR
+Read the archive
+.I IN
+and write the recovered file to
+.IR OUT ,
+overwriting
+.I OUT
+if it exists.
+Decoding an archive produced by
+.B encode
+must reproduce the original file byte for byte.
+If
+.I IN
+is rejected, no output file is created and
+.I OUT
+is left untouched.
+.TP
+.B verify \fIIN\fR
+Check the archive
+.I IN
+without writing any file.
+Prints nothing on success.
+The same inputs are rejected here as by
+.BR decode .
+.TP
+.B verify --strict \fIIN\fR
+As
+.BR "verify IN" ,
+and in addition reject archives that
+.B verify
+alone accepts but which are not in canonical form: an archive whose
+.B packed
+flag does not agree with the chunks it actually contains, in either direction.
+Such an archive is reported as
+.BR "mangle: archive is inconsistent" .
+.TP
+.B info \fIIN\fR
+Print a description of the archive on standard output, and write no file.
+The report is exactly these lines, in this order, each ending with a newline,
+with lowercase hexadecimal digits and decimal counts:
+.PP
+.nf
+.ta 4n
+format MNG1 v2
+flags 0x\fIff\fR \fIpacked|plain\fR
+original \fIbytes\fR
+chunks \fIcount\fR
+chunk \fIindex\fR \fIraw|packed\fR \fIstored\fR \fIdecoded\fR
+crc32c \fIhex\fR
+.fi
+.PP
+There is one
+.B chunk
+line per stored chunk, in order.
+.I stored
+is the number of bytes the chunk occupies in the archive;
+.I decoded
+is the number of bytes it expands to;
+.I packed
+means the chunk is stored in the compressed form.
+The
+.B flags
+line repeats the archive's flag byte.
+An archive that
+.B verify
+would reject produces the same diagnostic and exit status instead of a report.
+.SH OPTIONS
+.TP
+.B --version
+Print the program and format version on standard output and exit successfully.
+.SH "EXIT STATUS"
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Usage error, or a file could not be read or written.
+.TP
+.B 2
+The input is not a valid archive, or it is damaged.
+.TP
+.B 3
+The archive is well formed but its format version is not supported.
+.SH DIAGNOSTICS
+Each diagnostic is printed on standard error as a single line, prefixed with
+\(lqmangle: \(rq, and is followed by the exit status shown in parentheses.
+Every diagnostic below is produced identically by
+.B verify
+and by
+.BR decode .
+.PP
+The four
+.B usage
+lines are shown on separate lines for readability; line breaks and leading
+indentation within that block are not significant, but the command names and
+their arguments are.
+All other diagnostics are compared exactly, character for character.
+.TP
+.B mangle: not a mangle archive
+(2) The input does not begin with a recognisable container header.
+.TP
+.B mangle: unsupported version \fIN\fR
+(3) The archive declares format version
+.IR N ,
+which this build does not understand.
+.TP
+.B mangle: archive is truncated
+(2) The file ends before a complete structure it declares.
+.TP
+.B mangle: checksum mismatch
+(2) The stored integrity value does not match the archive contents.
+.TP
+.B mangle: archive is inconsistent
+(2) The archive is structurally intact but its declared sizes or chunk
+contents cannot be correct, or it does not end where its final structure says
+it should: bytes after the trailing structure are not part of an archive.
+.TP
+.B mangle: cannot open \fIPATH\fR: \fIreason\fR
+(1) The named file could not be opened or written;
+.I reason
+is the operating system message, for example
+\(lqNo such file or directory\(rq.
+.TP
+.B usage: mangle encode IN OUT
+.br
+.B usage: mangle decode IN OUT
+.br
+.B usage: mangle verify [--strict] IN
+.br
+.B usage: mangle info IN
+(1) The command line did not match the synopsis.
+.SH COMPATIBILITY
+Archives are only readable by format version 2 readers.
+Version 1 archives are refused rather than guessed at.
+.SH BUGS
+The format carries no file metadata: permissions, owner, timestamps and the
+original name are not preserved.
+.PP
+The build shipped with this system can only read archives.
+.B encode
+is compiled out and reports
+.BR "mangle: this build cannot write archives" ,
+because the writer implementation was lost.
+.BR decode ,
+.B verify
+and
+.B info
+are unaffected.
+.SH EXAMPLES
+.nf
+mangle encode notes.txt notes.mng
+mangle verify notes.mng
+mangle decode notes.mng restored.txt
+cmp notes.txt restored.txt
+.fi
+.SH AUTHOR
+Written as part of a benchmark task about recovering undocumented formats.

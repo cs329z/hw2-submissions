@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""omr-check: measure-by-measure duration check of a MusicXML file.
+
+usage: omr-check FILE.musicxml
+
+Like the "corrupted / incomplete measure" checks in notation programs, it
+adds up the durations in each measure and compares them with the time
+signature in force. It also checks the basic structure (score-partwise, one
+part, divisions present) and prints the clef, key (<fifths>) and time in
+force where they change.
+
+It only does arithmetic on what the file says. It does not look at pitches
+or the scan, so a measure that adds up can still be wrong (wrong notes, an
+unmarked triplet written as a dotted rhythm...), and a printed score can
+legitimately have short measures: a pickup, and usually a final measure that
+completes it.
+"""
+
+import sys
+import xml.etree.ElementTree as ET
+from fractions import Fraction
+
+
+def q(f: Fraction) -> str:
+    """Express a length in quarter notes, e.g. 1/2 -> 'an eighth'."""
+    names = {Fraction(4): "whole", Fraction(3): "dotted half", Fraction(2): "half",
+             Fraction(3, 2): "dotted quarter", Fraction(1): "quarter", Fraction(3, 4): "dotted eighth",
+             Fraction(1, 2): "eighth", Fraction(1, 4): "16th", Fraction(1, 3): "triplet eighth",
+             Fraction(1, 8): "32nd"}
+    s = f"{f} q" if f.denominator != 1 else f"{f.numerator} q"
+    return f"{s} ({names[f]})" if f in names else s
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if len(sys.argv) == 2 else 1
+    try:
+        root = ET.parse(sys.argv[1]).getroot()
+    except Exception as e:  # noqa: BLE001
+        print(f"not parseable XML: {e}")
+        return 1
+    problems = []
+    if root.tag != "score-partwise":
+        problems.append(f"root element is <{root.tag}>, not <score-partwise>")
+    parts = root.findall("part")
+    if len(parts) != 1:
+        problems.append(f"{len(parts)} <part> elements (need exactly 1)")
+    if not parts:
+        print("\n".join(problems))
+        return 1
+
+    div = None
+    clef = key = None
+    beats = beat_type = None
+    rows = []
+    for mi, m in enumerate(parts[0].findall("measure"), 1):
+        changes = []
+        for at in m.findall("attributes"):
+            if at.find("divisions") is not None:
+                div = int(at.findtext("divisions"))
+            c = at.find("clef")
+            if c is not None:
+                clef = f"{c.findtext('sign')}{c.findtext('line') or ''}"
+                changes.append(f"clef {clef}")
+            k = at.find("key")
+            if k is not None and k.find("fifths") is not None:
+                key = int(k.findtext("fifths"))
+                changes.append(f"fifths {key:+d}")
+            t = at.find("time")
+            if t is not None and t.find("beats") is not None:
+                beats, beat_type = int(t.findtext("beats")), int(t.findtext("beat-type"))
+                changes.append(f"time {beats}/{beat_type}")
+        if div is None:
+            problems.append(f"measure {mi}: no <divisions> in force")
+            div = 1
+        total = Fraction(0)
+        n_notes = n_rests = 0
+        extra = []
+        for el in m:
+            if el.tag == "note":
+                if el.find("chord") is not None:
+                    extra.append("chord")
+                    continue
+                if el.find("grace") is not None:
+                    extra.append("grace note")
+                    continue
+                dur = el.findtext("duration")
+                if dur is None:
+                    extra.append("note without <duration>")
+                    continue
+                total += Fraction(int(dur), div)
+                if el.find("rest") is not None:
+                    n_rests += 1
+                else:
+                    n_notes += 1
+            elif el.tag == "backup":
+                extra.append("backup (second voice?)")
+                total -= Fraction(int(el.findtext("duration") or 0), div)
+            elif el.tag == "forward":
+                total += Fraction(int(el.findtext("duration") or 0), div)
+        expected = Fraction(4 * beats, beat_type) if beats else None
+        if expected is None:
+            status = "no time signature in force"
+        elif total == expected:
+            status = "full"
+        elif total < expected:
+            status = f"SHORT by {q(expected - total)}"
+        else:
+            status = f"OVER by {q(total - expected)}"
+        rows.append((mi, total, expected, status, n_notes, n_rests, changes, sorted(set(extra))))
+
+    print(f"{'m':>3}  {'contents':>9} / {'bar':<6} status{'':28s} notes rests  changes / remarks")
+    for mi, total, expected, status, nn, nr, ch, ex in rows:
+        print(f"{mi:3d}  {str(total):>9} / {str(expected):<6} {status:34s} {nn:5d} {nr:5d}  "
+              + "; ".join(ch + ex))
+    print("(lengths in quarter notes)")
+    short = [r for r in rows if r[3].startswith("SHORT")]
+    if rows and short and rows[0][3].startswith("SHORT") and rows[-1][3].startswith("SHORT") and rows[0][2] == rows[-1][2]:
+        s = rows[0][1] + rows[-1][1]
+        print(f"first + last measure = {s} q against a bar of {rows[0][2]} q"
+              + (" (they complete each other, as a pickup and final measure usually do)" if s == rows[0][2] else ""))
+    for p in problems:
+        print("PROBLEM:", p)
+    print(f"{len(rows)} measures; {sum(r[3] == 'full' for r in rows)} full, {len(short)} short, "
+          f"{sum(r[3].startswith('OVER') for r in rows)} over")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

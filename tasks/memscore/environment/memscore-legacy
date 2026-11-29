@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""memscore-legacy: score a dataset with the legacy memscore scorer.
+
+Usage: memscore-legacy --data <dir> [--out <file>]
+
+The legacy scorer runs as a separate service. This command sends it the dataset's .json
+files and writes the results it returns to results.json in the current directory, or to
+--out. The service is being shut down.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+URL = os.environ.get("MEMSCORE_LEGACY_URL", "http://legacy:8000")
+
+
+def collect(data):
+    files = {}
+    for folder, _, names in os.walk(data):
+        for name in names:
+            if name.endswith(".json"):
+                path = os.path.join(folder, name)
+                with open(path, encoding="utf-8") as handle:
+                    files[os.path.relpath(path, data).replace(os.sep, "/")] = handle.read()
+    return files
+
+
+def score(files):
+    request = urllib.request.Request(URL + "/score", data=json.dumps({"files": files}).encode(),
+                                     headers={"Content-Type": "application/json"})
+    for _ in range(30):
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return json.load(response)["results"]
+        except urllib.error.HTTPError as error:
+            try:
+                message = json.load(error)["error"]
+            except Exception:
+                message = f"HTTP {error.code}"
+            sys.exit(f"memscore-legacy: error: {message}")
+        except OSError:
+            time.sleep(2)
+    sys.exit("memscore-legacy: error: cannot reach the legacy scoring service")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="memscore-legacy")
+    parser.add_argument("--data", required=True)
+    parser.add_argument("--out", default="results.json")
+    args = parser.parse_args()
+    if not os.path.isdir(args.data):
+        sys.exit(f"memscore-legacy: error: not a directory: {args.data}")
+    results = score(collect(args.data))
+    with open(args.out, "w") as handle:
+        json.dump(results, handle, indent=2, sort_keys=True)
+    print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()

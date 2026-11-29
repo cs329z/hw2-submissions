@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""omr-notes: tabulate a MusicXML file measure by measure.
+
+usage: omr-notes FILE.musicxml
+
+For every measure prints attribute changes (divisions, key, time, clef),
+each note/rest with pitch as encoded (step, alter, octave), duration in
+quarter notes, type/dots, chord/tie/tuplet flags, lyric syllables, homr's
+<!-- imgpos: x, y --> comment if present (approximate: often a space or
+more off in y), barlines and endings, and titles / credits / text
+directions. The measure's total duration (in quarter notes) is compared
+with the time signature in force ('!' marks a mismatch; a short first or
+last measure may be a legitimate pickup).
+"""
+
+import re
+import sys
+import xml.etree.ElementTree as ET
+from fractions import Fraction
+
+ALTER = {-2: "bb", -1: "b", 0: "", 1: "#", 2: "x"}
+
+
+class CommentParser(ET.TreeBuilder):
+    def comment(self, data):
+        self.start(ET.Comment, {})
+        self.data(data)
+        self.end(ET.Comment)
+
+
+def local(tag):
+    return tag.split("}", 1)[1] if isinstance(tag, str) and "}" in tag else tag
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 2
+    parser = ET.XMLParser(target=CommentParser(insert_comments=True))
+    root = ET.parse(sys.argv[1], parser=parser).getroot()
+    for el in root.iter():
+        if isinstance(el.tag, str):
+            el.tag = local(el.tag)
+    texts = [("work-title", e.text) for e in root.findall("work/work-title")]
+    texts += [("movement-title", e.text) for e in root.findall("movement-title")]
+    texts += [("credit-words", e.text) for e in root.findall("credit/credit-words")]
+    for kind, t in texts:
+        print(f"{kind}: {t!r}")
+    parts = root.findall("part")
+    print(f"{len(parts)} part(s)")
+    divisions, beats, time_str = None, None, None
+    for pi, part in enumerate(parts, 1):
+        if len(parts) > 1:
+            print(f"=== part {pi}")
+        for mi, m in enumerate(part.findall("measure")):
+            info = []
+            for at in m.findall("attributes"):
+                if at.find("divisions") is not None:
+                    divisions = Fraction(at.findtext("divisions"))
+                    info.append(f"divisions={divisions}")
+                for k in at.findall("key"):
+                    info.append(f"key fifths={k.findtext('fifths')}")
+                for t in at.findall("time"):
+                    beats = Fraction(int(t.findtext("beats")) * 4, int(t.findtext("beat-type")))
+                    time_str = f"{t.findtext('beats')}/{t.findtext('beat-type')}"
+                    info.append(f"time {t.findtext('beats')}/{t.findtext('beat-type')}")
+                for c in at.findall("clef"):
+                    info.append(f"clef {c.findtext('sign')}{c.findtext('line') or ''}")
+            print(f"--- measure #{mi} (number={m.get('number')})" + (f"  [{', '.join(info)}]" if info else ""))
+            total, idx = Fraction(0), 0
+            for child in m:
+                if child.tag == "barline":
+                    extra = [f"ending {e.get('number')} {e.get('type')}" for e in child.findall("ending")]
+                    extra += [f"repeat {r.get('direction')}" for r in child.findall("repeat")]
+                    style = child.findtext("bar-style") or "(no bar-style)"
+                    print(f"      barline {child.get('location')}: {style}" + (f" [{', '.join(extra)}]" if extra else ""))
+                if child.tag == "direction":
+                    for w in child.findall("direction-type/words"):
+                        print(f"      text direction: {w.text!r}")
+                if child.tag != "note":
+                    continue
+                n = child
+                if n.find("rest") is not None:
+                    what = "rest"
+                else:
+                    p = n.find("pitch")
+                    alter = int(Fraction(p.findtext("alter") or 0))
+                    what = f"{p.findtext('step')}{ALTER.get(alter, alter)}{p.findtext('octave')}"
+                dur_el = n.find("duration")
+                dur = Fraction(dur_el.text) / divisions if dur_el is not None and divisions else Fraction(0)
+                flags = []
+                if n.find("chord") is not None:
+                    flags.append("chord")
+                else:
+                    total += dur
+                if n.find("grace") is not None:
+                    flags.append("grace")
+                for t in n.findall("tie"):
+                    flags.append(f"tie-{t.get('type')}")
+                tm = n.find("time-modification")
+                if tm is not None:
+                    flags.append(f"tuplet {tm.findtext('actual-notes')}:{tm.findtext('normal-notes')}")
+                typ = (n.findtext("type") or "") + "." * len(n.findall("dot"))
+                lyr = " ".join(f"'{l.findtext('text')}'" for l in n.findall("lyric"))
+                pos = ""
+                for c in n:
+                    if c.tag is ET.Comment:
+                        mm = re.search(r"imgpos:\s*([\d.]+)\s*,\s*([\d.]+)", c.text or "")
+                        if mm:
+                            pos = f"imgpos=({mm.group(1)},{mm.group(2)})"
+                print(f"   {idx:2d}  {what:6s} {str(dur):>5s} q  {typ:9s} {' '.join(flags):12s} {lyr:12s} {pos}")
+                idx += 1
+            mark = "" if beats is None or total == beats else "  !"
+            print(f"      total {total} quarter(s)"
+                  + (f" vs {beats} in time signature {time_str}" if beats else "") + mark)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

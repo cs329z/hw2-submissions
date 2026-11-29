@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""omr-view: render regions of a score image as compact text.
+
+usage: omr-view IMAGE X0 Y0 X1 Y1 [X0 Y0 X1 Y1 ...] [options]
+       omr-view SCORE_DIR_OR_PNG --measure N[,N...] [--lyrics] [options]
+
+  Several regions (or measures) can be given in one call; they are printed
+  one after another. Prefer that to one call per region.
+
+  --measure N    homr's measure N (as numbered in homr_output.musicxml), from
+                 its bar line to the next, STRAIGHTENED: every column is
+                 resampled along homr's staff lines, so the lines are level
+                 even where the page curls, and each text row is a staff
+                 position. Rows are labelled L1-L5 (lines, bottom to top),
+                 S1-S4 (spaces), ledger positions, and the pitch each means in
+                 the clef in force (key signature and accidentals NOT
+                 applied): a notehead's row gives its letter and octave.
+                 The x ruler is scan x. Under the picture, a row of letters
+                 marks each symbol homr's decoder emitted there, and a table
+                 lists what homr read for each (rhythm, pitch, accidental)
+                 with the decoder's alternatives. Bounds come from homr's own
+                 bar lines, so they are wrong where homr missed or invented a
+                 bar line. Only works on a score.png that has
+                 homr_output.musicxml and homr_internals.json next to it.
+                 Wide measures are split into panels; N.P shows only panel P.
+                 List several (--measure 3,4,5): as many as fit are shown,
+                 and the tool says which are left for the next call.
+  --lyrics       with --measure: also include 7 staff spaces below the staff
+                 (where lyrics are)
+
+  braille (default)  each character is a 2x4 block of pixels (Unicode
+                     braille; a raised dot = ink).
+  ascii              one character per pixel: '#' ink, ' ' paper
+  shade              one character per pixel, 5 grey levels ' .:o#'
+                     (no thresholding; useful when ink is faint)
+
+  --threshold T      ink = grey < T (0-255). Default: Otsu on the region.
+  --raw              skip the light blur that suppresses scan grain before
+                     thresholding (shows every speck; faint thin strokes
+                     may survive better)
+  --scale S          resample the region by S before rendering (e.g. 2 to
+                     enlarge small glyphs). Default: 1 (0.7 for --measure; wide
+                     measures are split into panels), reduced automatically
+                     (and said so) when the region would not fit.
+  --staff            mark rows that contain a detected staff line (L1 = bottom
+                     line of the nearest system), measured at the region centre
+
+For regions, rows are prefixed with the image y of their first pixel row and
+a ruler on top gives image x. Coordinates always refer to the ORIGINAL image.
+Each picture is at most 120 columns x 60 rows of text. The harness cuts off
+command output beyond 10,000 characters, so a call that asks for more than
+fits stops early and says what it has not shown yet.
+"""
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/opt/omr-tools")
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+import omrlib  # noqa: E402
+
+MAX_COLS, MAX_ROWS = 120, 60
+LIMIT = 10000        # the agent harness truncates longer command output
+BUDGET = 9300        # what this tool lets itself print per call
+PANEL_PX = 300       # widest stretch of a measure shown in one picture
+MEASURE_SCALE = 0.7  # default scale of measure pictures
+BRAILLE_BITS = [(0, 0, 0x01), (0, 1, 0x02), (0, 2, 0x04), (1, 0, 0x08),
+                (1, 1, 0x10), (1, 2, 0x20), (0, 3, 0x40), (1, 3, 0x80)]
+LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def render(gray, systems_cache, x0, y0, x1, y1, a, marks_x=None) -> bool:
+    """Render one region as text. marks_x: [(image_x, label)] shown on a row below."""
+    out = []
+    print = out.append  # noqa: A001
+    H, W = gray.shape
+    x0, x1 = sorted((max(0, int(x0)), min(W, int(x1))))
+    y0, y1 = sorted((max(0, int(y0)), min(H, int(y1))))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        print(f"empty region; image is {W}x{H}")
+        return "\n".join(out)
+    px_per_col, px_per_row = (2, 4) if a.mode == "braille" else (1, 1)
+    w, h = x1 - x0, y1 - y0
+    s = a.scale if a.scale else 1.0
+    fit = min(MAX_COLS * px_per_col / w, MAX_ROWS * px_per_row / h)
+    note = ""
+    if s > fit:
+        note = f"; scale reduced from {s:g} to {fit:.2f} to fit"
+        s = fit
+    pad = 6
+    big = gray[max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad].astype(np.float32)
+    if not a.raw:  # suppress scan grain before thresholding
+        big = cv2.GaussianBlur(big, (0, 0), 1.2)
+    crop = big[y0 - max(0, y0 - pad):, x0 - max(0, x0 - pad):][: y1 - y0, : x1 - x0]
+    if s != 1.0:
+        crop = cv2.resize(crop, (max(1, round(crop.shape[1] * s)), max(1, round(crop.shape[0] * s))),
+                          interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+    ch, cw = crop.shape
+    cols, rows = -(-cw // px_per_col), -(-ch // px_per_row)
+
+    thr = omrlib.otsu(crop) if a.threshold is None else a.threshold
+    ink = crop < thr
+
+    marks = {}
+    if a.staff:
+        try:
+            if "s" not in systems_cache:
+                systems_cache["s"] = omrlib.detect_staves(gray)
+            systems = systems_cache["s"]
+            cx = (x0 + x1) / 2
+            k = omrlib.nearest_system(systems, cx, (y0 + y1) / 2)
+            if omrlib.extrapolated(systems[k], cx):
+                print(f"(warning: staff lines were measured only for x in [{systems[k]['x_min']}, "
+                      f"{systems[k]['x_max']}]; markers at x={cx:g} are extrapolated)")
+            for li, ly in enumerate(omrlib.lines_at(systems[k], cx), 1):
+                r = int((ly - y0) * s // px_per_row)
+                if 0 <= r < rows:
+                    marks.setdefault(r, []).append(f"L{li}")
+        except Exception as exc:  # staff detection is best effort
+            print(f"(staff detection failed: {exc})")
+
+    step_px = 10 * px_per_col / s
+    ruler = [" "] * cols
+    for c in range(0, cols, 10):
+        label = str(int(round(x0 + c * px_per_col / s)))
+        for i, chr_ in enumerate(label):
+            if c + i < cols:
+                ruler[c + i] = chr_
+    print(f"region {x0} {y0} {x1} {y1}: one char = {px_per_col / s:.3g} px wide, {px_per_row / s:.3g} px tall; "
+          f"ink < {thr:.0f}{note}")
+    print(f"x:    {''.join(ruler)}")
+
+    shades = " .:o#"
+    for r in range(rows):
+        if a.mode == "braille":
+            line = []
+            for c in range(cols):
+                bits = 0
+                for dx, dy, bit in BRAILLE_BITS:
+                    yy, xx = r * 4 + dy, c * 2 + dx
+                    if yy < ch and xx < cw and ink[yy, xx]:
+                        bits |= bit
+                line.append(chr(0x2800 + bits))
+            text = "".join(line)
+        elif a.mode == "ascii":
+            text = "".join("#" if v else " " for v in ink[r])
+        else:
+            norm = np.clip((255 - crop[r]) / 255 * (len(shades) - 1), 0, len(shades) - 1)
+            text = "".join(shades[int(round(v))] for v in norm)
+        y_label = int(round(y0 + r * px_per_row / s))
+        tail = ("  <- " + ",".join(marks[r])) if r in marks else ""
+        print(f"{y_label:4d}  {text}{tail}")
+    if marks_x:
+        row = [" "] * cols
+        for mx, lab in marks_x:
+            c = int((mx - x0) * s // px_per_col)
+            if 0 <= c < cols:
+                row[c] = lab if row[c] == " " else "+"
+        print(f"homr: {''.join(row)}")
+    return "\n".join(out)
+
+
+STEP_NAMES = "CDEFGABC"
+CLEF_REF = {"G": 4 * 7 + 4, "F": 3 * 7 + 3, "C": 4 * 7 + 0}  # G4, F3, C4 as diatonic indices
+
+
+def pitch_name(idx: int) -> str:
+    return f"{'CDEFGAB'[idx % 7]}{idx // 7}"
+
+
+def render_measure(gray, lines, clef, x0, x1, a, marks_x, below) -> str:
+    """A straightened view of x0..x1 of one system: every column is resampled
+    along homr's staff lines, so lines are level and rows are staff positions."""
+    above = 3
+    sp_out = 16.0 * (a.scale / MEASURE_SCALE)          # output pixels per staff space
+    H, W = gray.shape
+    lx = [np.array([p[0] for p in ln]) for ln in lines]
+    ly = [np.array([p[1] for p in ln]) for ln in lines]
+    order = [np.argsort(v) for v in lx]
+
+    def line_y(i, x):
+        return np.interp(x, lx[i][order[i]], ly[i][order[i]])
+
+    xm = np.linspace(x0, x1, 9)
+    space_px = float(np.mean([(line_y(0, x) - line_y(4, x)) / 4 for x in xm]))
+    k = sp_out / space_px                              # horizontal output px per scan px
+    px_per_col, px_per_row = (2, 4) if a.mode == "braille" else (1, 1)
+    w_out = int(round((x1 - x0) * k))
+    if w_out / px_per_col > MAX_COLS:
+        k = MAX_COLS * px_per_col / (x1 - x0)
+        w_out = int(round((x1 - x0) * k))
+    h_out = int(round((above + 4 + below) * sp_out))
+    xs = x0 + np.arange(w_out) / k
+    top, bot = line_y(4, xs), line_y(0, xs)
+    sp = (bot - top) / 4
+    v = np.arange(h_out, dtype=np.float32)
+    off = px_per_row / 2 - 0.5                       # put each line in the middle of a text row
+    mapy = (top[None, :] + (v[:, None] - above * sp_out - off) / sp_out * sp[None, :]).astype(np.float32)
+    mapx = np.repeat(xs[None, :].astype(np.float32), h_out, axis=0)
+    src = gray.astype(np.float32)
+    if not a.raw:
+        src = cv2.GaussianBlur(src, (0, 0), 1.2)
+    img = cv2.remap(src, mapx, mapy, cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+    thr = omrlib.otsu(img) if a.threshold is None else a.threshold
+    ink = img < thr
+    cols, rows = -(-w_out // px_per_col), -(-h_out // px_per_row)
+
+    # staff position p: 0 = bottom line L1, 1 = space above it, ... 8 = top line L5
+    sign, line_no = clef
+    l1 = CLEF_REF[sign] - 2 * (line_no - 1)
+    labels = {}
+    for p in range(-2 * below, 9 + 2 * above):
+        vv = (above + 4) * sp_out - p * sp_out / 2 + off
+        r = int(vv // px_per_row)
+        if 0 <= r < rows:
+            if p % 2 == 0 and 0 <= p <= 8:
+                pos = f"L{p // 2 + 1}"
+            elif p % 2 == 1 and 0 < p < 8:
+                pos = f"S{p // 2 + 1}"
+            else:
+                pos = "ledger" if p % 2 == 0 else ""
+            labels[r] = f"{pos:>6} {pitch_name(l1 + p):>3}"
+    out = [f"straightened along homr's staff lines; row labels = staff position and the pitch it means in "
+           f"{sign}{line_no} clef (key signature and accidentals NOT applied); ruler = scan x; ink < {thr:.0f}"]
+    ruler = [" "] * cols
+    for c in range(0, cols, 10):
+        lab = str(int(round(x0 + c * px_per_col / k)))
+        for i, ch_ in enumerate(lab):
+            if c + i < cols:
+                ruler[c + i] = ch_
+    out.append(f"{'x:':>10}  {''.join(ruler)}")
+    shades = " .:o#"
+    for r in range(rows):
+        if a.mode == "braille":
+            line = []
+            for c in range(cols):
+                bits = 0
+                for dx, dy, bit in BRAILLE_BITS:
+                    yy, xx = r * 4 + dy, c * 2 + dx
+                    if yy < h_out and xx < w_out and ink[yy, xx]:
+                        bits |= bit
+                line.append(chr(0x2800 + bits))
+            text = "".join(line)
+        elif a.mode == "ascii":
+            text = "".join("#" if t else " " for t in ink[r])
+        else:
+            norm = np.clip((255 - img[r]) / 255 * (len(shades) - 1), 0, len(shades) - 1)
+            text = "".join(shades[int(round(t))] for t in norm)
+        out.append(f"{labels.get(r, ''):>10}  {text}")
+    if marks_x:
+        row = [" "] * cols
+        for mx, lab in marks_x:
+            c = int((mx - x0) * k // px_per_col)
+            if 0 <= c < cols:
+                row[c] = lab if row[c] == " " else "+"
+        out.append(f"{'homr:':>10}  {''.join(row)}")
+    return "\n".join(out)
+
+
+def measure_regions(img: Path, a):
+    """One entry per panel of each requested measure."""
+    d = img.parent
+    try:
+        internals = json.loads((d / "homr_internals.json").read_text())
+        xml = (d / "homr_output.musicxml").read_text()
+    except OSError:
+        sys.exit("--measure needs score.png with homr_output.musicxml and homr_internals.json next to it")
+    meas = re.findall(r"<measure\b.*?</measure>", xml, re.S)
+    system_of = []
+    sysno = 1
+    for i, m in enumerate(meas):
+        if i and "new-system" in m:
+            sysno += 1
+        system_of.append(sysno)
+    staves = {st["system"]: st["lines_bottom_to_top"] for st in internals["staves"]}
+    dec = {sr["system"]: sr["symbols"] for sr in internals["decoder"]}
+    out = []
+    panels: dict = {}
+    for spec in a.measure:
+        n, _, p = spec.partition(".")
+        if p:
+            panels.setdefault(int(n), set()).add(int(p))
+    order = list(dict.fromkeys(int(spec.partition(".")[0]) for spec in a.measure))
+    for n in order:
+        if not 1 <= n <= len(meas):
+            print(f"homr_output.musicxml has measures 1..{len(meas)}")
+            continue
+        si = system_of[n - 1]
+        xs = [int(x) for x, _ in re.findall(r"imgpos: (-?\d+), (-?\d+)", meas[n - 1])]
+        lines = staves[si]
+        sx0, sx1 = min(p[0] for p in lines[2]), max(p[0] for p in lines[2])
+        bars = [t["pos"][0] for t in dec.get(si, []) if t["rhythm"] == "barline" and t["pos"]]
+        if xs:
+            left = max([b for b in bars if b < min(xs)], default=sx0)
+            right = min([b for b in bars if b > max(xs)], default=sx1)
+        else:
+            left, right = sx0, sx1
+        x0, x1 = left - 8, right + 8
+        clef = ("G", 2)
+        for sj in range(1, si + 1):
+            for t in dec.get(sj, []):
+                if t["rhythm"].startswith("clef_") and (sj < si or (t["pos"] and t["pos"][0] < x1)):
+                    c = t["rhythm"][5:]
+                    if c[:1] in CLEF_REF and c[1:].isdigit():
+                        clef = (c[0], int(c[1:]))
+        toks = [t for t in dec.get(si, []) if t["pos"] and left - 1 <= t["pos"][0] <= right + 1]
+        marks, table = [], []
+        for k, t in enumerate(toks):
+            lab = LABELS[k % len(LABELS)]
+            marks.append((t["pos"][0], lab))
+            read = t["rhythm"]
+            if t["pitch"] not in (".", "_"):
+                read += f" {t['pitch']}" + ("" if t["lift"] in (".", "_") else t["lift"])
+            alts = []
+            for head in ("rhythm", "pitch", "lift"):
+                ch = [f"{lb}:{p:.2f}" for lb, p in t["top3"][head] if p >= 0.01]
+                if len(ch) > 1 or (ch and t["top3"][head][0][1] < 0.85):
+                    alts.append(f"{head} " + " ".join(ch))
+            table.append(f"  {lab}  x={t['pos'][0]:6.0f} y={t['pos'][1]:5.0f}  {read:22s} {'; '.join(alts)}")
+        # wide measures (e.g. the first of a system, with clef and key) are cut
+        # into panels so that each stays legible
+        k = max(1, int(np.ceil((x1 - x0) / PANEL_PX)))
+        edges = np.linspace(x0, x1, k + 1)
+        wanted = panels.get(n)
+        for pi in range(k):
+            if wanted is not None and pi + 1 not in wanted:
+                continue
+            px0, px1 = edges[pi] - (6 if pi else 0), edges[pi + 1] + (6 if pi < k - 1 else 0)
+            part = f" panel {pi + 1}/{k}" if k > 1 else ""
+            title = (f"== homr measure {n}{part} (system {si}), x {px0:.0f}-{px1:.0f}"
+                     + ("; letters = homr's symbols (+ = two at one spot), listed after the last panel" if k > 1 else
+                        "; letters = homr's symbols (+ = two at one spot)"))
+            last = pi == k - 1
+            out.append((f"{n}.{pi + 1}" if k > 1 else f"{n}", px0, px1, lines, clef, marks, title,
+                        (table or ["  (no decoder symbols here)"]) if last else None))
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image")
+    ap.add_argument("coords", nargs="*", type=int)
+    ap.add_argument("--measure", type=lambda v: [x for x in v.split(",") if x])
+    ap.add_argument("--lyrics", action="store_true")
+    ap.add_argument("--mode", choices=["braille", "ascii", "shade"], default="braille")
+    ap.add_argument("--threshold", type=float)
+    ap.add_argument("--scale", type=float)
+    ap.add_argument("--staff", action="store_true")
+    ap.add_argument("--raw", action="store_true")
+    a = ap.parse_args()
+
+    img = Path(a.image)
+    if img.is_dir():
+        img = img / "score.png"
+    if not a.measure and (not a.coords or len(a.coords) % 4):
+        print("give X0 Y0 X1 Y1 (one or more groups of four numbers) or --measure N", file=sys.stderr)
+        return 1
+    gray = omrlib.load_gray(str(img), denoise=False)  # blurred below unless --raw
+    cache: dict = {}
+    chunks = []  # (spec, text)
+    if a.measure:
+        if a.scale is None:
+            a.scale = MEASURE_SCALE
+        for spec, x0, x1, lines, clef, marks, title, table in measure_regions(img, a):
+            text = title + "\n" + render_measure(gray, lines, clef, x0, x1, a, marks, 7 if a.lyrics else 3)
+            if table is not None:
+                text += "\n" + "\n".join(table)
+            chunks.append((f"--measure {spec}", text + "\n"))
+    multi = len(a.coords) > 4
+    for i in range(0, len(a.coords), 4):
+        head = f"== region {i // 4 + 1}\n" if multi else ""
+        chunks.append((" ".join(map(str, a.coords[i:i + 4])), head + render(gray, cache, *a.coords[i:i + 4], a)))
+    used = 0
+    for j, (spec, text) in enumerate(chunks):
+        if j and used + len(text) > BUDGET:
+            rest = [sp for sp, _ in chunks[j:]]
+            ms = ",".join(sp.split()[1] for sp in rest if sp.startswith("--measure"))
+            rg = " ".join(sp for sp in rest if not sp.startswith("--measure"))
+            print(f"(stopped here: one command's output is cut off beyond {LIMIT} characters. Not shown yet: "
+                  + "; ".join(x for x in (f"--measure {ms}" if ms else "", f"regions {rg}" if rg else "") if x)
+                  + ". Ask for them in another call.)")
+            break
+        print(text)
+        used += len(text) + 1
+    return 0
+
+
+
+if __name__ == "__main__":
+    sys.exit(main())

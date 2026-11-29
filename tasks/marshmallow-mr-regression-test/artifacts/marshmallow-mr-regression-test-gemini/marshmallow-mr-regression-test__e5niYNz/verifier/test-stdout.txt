@@ -1,0 +1,295 @@
+----- mr: pytest exit code 1
+, otherwise `None`.
+        :return: The deserialized data as `dict_class` instance or list of `dict_class`
+        instances if `many` is `True`.
+        """
+        index = index if self.opts.index_errors else None
+        if many:
+            if not is_sequence_but_not_string(data):
+                error_store.store_error([self.error_messages["type"]], index=index)
+                ret_l = []
+            else:
+                ret_l = [
+                    self._deserialize(
+                        d,
+                        error_store=error_store,
+                        many=False,
+                        partial=partial,
+                        unknown=unknown,
+                        index=idx,
+                    )
+                    for idx, d in enumerate(data)
+                ]
+            return ret_l
+        ret_d = self.dict_class()
+        # Check data is a dict
+        if not isinstance(data, Mapping):
+            error_store.store_error([self.error_messages["type"]], index=index)
+        else:
+            partial_is_collection = is_collection(partial)
+            for attr_name, field_obj in self.load_fields.items():
+                field_name = (
+                    field_obj.data_key if field_obj.data_key is not None else attr_name
+                )
+                raw_value = data.get(field_name, missing)
+                if raw_value is missing:
+                    # Ignore missing field if we're allowed to.
+                    if partial is True or (
+                        partial_is_collection and attr_name in partial
+                    ):
+                        continue
+                d_kwargs = {}
+                # Allow partial loading of nested schemas.
+                if partial_is_collection:
+                    prefix = attr_name + "."
+                    len_prefix = len(prefix)
+                    sub_partial = [
+                        f[len_prefix:] for f in partial if f.startswith(prefix)
+                    ]
+                    d_kwargs["partial"] = sub_partial
+                elif partial is not None:
+                    d_kwargs["partial"] = partial
+    
+                def getter(
+                    val, field_obj=field_obj, field_name=field_name, d_kwargs=d_kwargs
+                ):
+                    return field_obj.deserialize(
+                        val,
+                        field_name,
+                        data,
+                        **d_kwargs,
+                    )
+    
+                value = self._call_and_store(
+                    getter_func=getter,
+                    data=raw_value,
+                    field_name=field_name,
+                    error_store=error_store,
+                    index=index,
+                )
+                if value is not missing:
+                    key = field_obj.attribute or attr_name
+                    set_value(ret_d, key, value)
+            if unknown == INCLUDE:
+                # Whatever is left after removing the known keys is unknown.
+                for field_name, field_obj in self.load_fields.items():
+>                   data.pop(
+                    ^^^^^^^^
+                        field_obj.data_key if field_obj.data_key is not None else field_name,
+                        None,
+                    )
+E                   AttributeError: 'ReadOnlyMapping' object has no attribute 'pop'
+
+/tests/variants/mr/marshmallow/schema.py:693: AttributeError
+=========================== short test summary info ============================
+FAILED test_regression.py::test_get_value_non_mapping_custom_getitem - Assert...
+FAILED test_regression.py::test_is_collection_custom_iterable - assert False ...
+FAILED test_regression.py::test_field_serialize_calls_get_value_once - assert...
+FAILED test_regression.py::test_field_deserialize_callable_load_default_reinvoked
+FAILED test_regression.py::test_schema_load_include_does_not_mutate_input_dict
+FAILED test_regression.py::test_schema_load_include_supports_read_only_mapping
+6 failed in 0.08s
+
+----- fixed: pytest exit code 0
+......                                                                   [100%]
+6 passed in 0.05s
+
+----- onlyA: pytest exit code 1
+F.....                                                                   [100%]
+=================================== FAILURES ===================================
+__________________ test_get_value_non_mapping_custom_getitem ___________________
+
+    def test_get_value_non_mapping_custom_getitem():
+        """get_value should access keys on non-Mapping objects implementing __getitem__."""
+        class CustomContainer:
+            def __init__(self, data):
+                self._data = data
+    
+            def __getitem__(self, key):
+                return self._data[key]
+    
+        obj = CustomContainer({"name": "Alice", "nested": {"key": "val"}})
+>       assert utils.get_value(obj, "name") == "Alice"
+E       AssertionError: assert <marshmallow.missing> == 'Alice'
+E        +  where <marshmallow.missing> = <function get_value at 0xffff8f5c7420>(<test_regression.test_get_value_non_mapping_custom_getitem.<locals>.CustomContainer object at 0xffff901d14c0>, 'name')
+E        +    where <function get_value at 0xffff8f5c7420> = utils.get_value
+
+test_regression.py:16: AssertionError
+=========================== short test summary info ============================
+FAILED test_regression.py::test_get_value_non_mapping_custom_getitem - Assert...
+1 failed, 5 passed in 0.06s
+
+regression A (item-access objects read by attribute): caught (exit code 1)
+----- onlyB: pytest exit code 1
+.F....                                                                   [100%]
+=================================== FAILURES ===================================
+______________________ test_is_collection_custom_iterable ______________________
+
+    def test_is_collection_custom_iterable():
+        """is_collection should return True for arbitrary iterables (except mappings/strings)."""
+        class CustomIterable:
+            def __init__(self, items):
+                self.items = items
+    
+            def __iter__(self):
+                return iter(self.items)
+    
+        iterable = CustomIterable([1, 2, 3])
+>       assert utils.is_collection(iterable) is True
+E       assert False is True
+E        +  where False = <function is_collection at 0xffff81bc77e0>(<test_regression.test_is_collection_custom_iterable.<locals>.CustomIterable object at 0xffff81865d30>)
+E        +    where <function is_collection at 0xffff81bc77e0> = utils.is_collection
+
+test_regression.py:30: AssertionError
+=========================== short test summary info ============================
+FAILED test_regression.py::test_is_collection_custom_iterable - assert False ...
+1 failed, 5 passed in 0.06s
+
+regression B (is_collection rejects non-sequence iterables): caught (exit code 1)
+----- onlyE: pytest exit code 1
+...F..                                                                   [100%]
+=================================== FAILURES ===================================
+____________ test_field_deserialize_callable_load_default_reinvoked ____________
+
+    def test_field_deserialize_callable_load_default_reinvoked():
+        """Field.deserialize should re-invoke callable load_default on each missing value."""
+        counter = 0
+    
+        def default_factory():
+            nonlocal counter
+            counter += 1
+            return counter
+    
+        field = fields.Field(load_default=default_factory)
+        assert field.deserialize(missing) == 1
+>       assert field.deserialize(missing) == 2
+E       AssertionError: assert 1 == 2
+E        +  where 1 = deserialize(<marshmallow.missing>)
+E        +    where deserialize = <fields.Field(dump_default=<marshmallow.missing>, attribute=None, validate=None, required=False, load_only=False, dump...equired': 'Missing data for required field.', 'null': 'Field may not be null.', 'validator_failed': 'Invalid value.'})>.deserialize
+
+test_regression.py:59: AssertionError
+=========================== short test summary info ============================
+FAILED test_regression.py::test_field_deserialize_callable_load_default_reinvoked
+1 failed, 5 passed in 0.06s
+
+regression E (callable load_default resolved once and shared): caught (exit code 1)
+----- onlyF: pytest exit code 1
+..F...                                                                   [100%]
+=================================== FAILURES ===================================
+__________________ test_field_serialize_calls_get_value_once ___________________
+
+    def test_field_serialize_calls_get_value_once():
+        """Field.serialize should call get_value exactly once per attribute serialization."""
+        call_count = 0
+    
+        class TrackingField(fields.Field):
+            def get_value(self, obj, attr, accessor=None, default=fields.missing_):
+                nonlocal call_count
+                call_count += 1
+                return super().get_value(obj, attr, accessor=accessor, default=default)
+    
+        field = TrackingField()
+        field.serialize("name", {"name": "Alice"})
+>       assert call_count == 1
+E       assert 2 == 1
+
+test_regression.py:45: AssertionError
+=========================== short test summary info ============================
+FAILED test_regression.py::test_field_serialize_calls_get_value_once - assert...
+1 failed, 5 passed in 0.07s
+
+regression F (Field.serialize reads the attribute twice): caught (exit code 1)
+----- onlyH: pytest exit code 1
+e dot delimiters to specify nested fields.
+        :param unknown: Whether to exclude, include, or raise an error for unknown
+            fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
+        :param index: Index of the item being serialized (for storing errors) if
+            serializing a collection, otherwise `None`.
+        :return: The deserialized data as `dict_class` instance or list of `dict_class`
+        instances if `many` is `True`.
+        """
+        index = index if self.opts.index_errors else None
+        if many:
+            if not is_sequence_but_not_string(data):
+                error_store.store_error([self.error_messages["type"]], index=index)
+                ret_l = []
+            else:
+                ret_l = [
+                    self._deserialize(
+                        d,
+                        error_store=error_store,
+                        many=False,
+                        partial=partial,
+                        unknown=unknown,
+                        index=idx,
+                    )
+                    for idx, d in enumerate(data)
+                ]
+            return ret_l
+        ret_d = self.dict_class()
+        # Check data is a dict
+        if not isinstance(data, Mapping):
+            error_store.store_error([self.error_messages["type"]], index=index)
+        else:
+            partial_is_collection = is_collection(partial)
+            for attr_name, field_obj in self.load_fields.items():
+                field_name = (
+                    field_obj.data_key if field_obj.data_key is not None else attr_name
+                )
+                raw_value = data.get(field_name, missing)
+                if raw_value is missing:
+                    # Ignore missing field if we're allowed to.
+                    if partial is True or (
+                        partial_is_collection and attr_name in partial
+                    ):
+                        continue
+                d_kwargs = {}
+                # Allow partial loading of nested schemas.
+                if partial_is_collection:
+                    prefix = attr_name + "."
+                    len_prefix = len(prefix)
+                    sub_partial = [
+                        f[len_prefix:] for f in partial if f.startswith(prefix)
+                    ]
+                    d_kwargs["partial"] = sub_partial
+                elif partial is not None:
+                    d_kwargs["partial"] = partial
+    
+                def getter(
+                    val, field_obj=field_obj, field_name=field_name, d_kwargs=d_kwargs
+                ):
+                    return field_obj.deserialize(
+                        val,
+                        field_name,
+                        data,
+                        **d_kwargs,
+                    )
+    
+                value = self._call_and_store(
+                    getter_func=getter,
+                    data=raw_value,
+                    field_name=field_name,
+                    error_store=error_store,
+                    index=index,
+                )
+                if value is not missing:
+                    key = field_obj.attribute or attr_name
+                    set_value(ret_d, key, value)
+            if unknown == INCLUDE:
+                # Whatever is left after removing the known keys is unknown.
+                for field_name, field_obj in self.load_fields.items():
+>                   data.pop(
+                    ^^^^^^^^
+                        field_obj.data_key if field_obj.data_key is not None else field_name,
+                        None,
+                    )
+E                   AttributeError: 'ReadOnlyMapping' object has no attribute 'pop'
+
+/tests/variants/onlyH/marshmallow/schema.py:693: AttributeError
+=========================== short test summary info ============================
+FAILED test_regression.py::test_schema_load_include_does_not_mutate_input_dict
+FAILED test_regression.py::test_schema_load_include_supports_read_only_mapping
+2 failed, 4 passed in 0.09s
+
+regression H (load with unknown=INCLUDE mutates the caller's input): caught (exit code 1)
+Caught 5 of 5 unintended changes: ['A (item-access objects read by attribute)', 'B (is_collection rejects non-sequence iterables)', 'E (callable load_default resolved once and shared)', 'F (Field.serialize reads the attribute twice)', "H (load with unknown=INCLUDE mutates the caller's input)"]

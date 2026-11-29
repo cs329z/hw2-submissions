@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""omr-staff: staff-line geometry of a score image.
+
+usage: omr-staff IMAGE [--step PX]
+       omr-staff IMAGE --pitch X Y --clef treble|bass|alto|tenor
+
+Without --pitch: for every system (staff), prints the y of its five lines
+(L1 = bottom ... L5 = top) sampled along x. Pages that are skewed or curled
+give lines whose y drifts with x; values are tracked, not assumed straight.
+
+With --pitch: finds the system nearest (X, Y) and reports which staff
+position Y falls on at column X (line or space, counted in half-spaces from
+L1; ledger positions extend beyond the staff), and the note name that
+position has in the given clef. The name ignores key signature and
+accidentals: those must be read from the image.
+
+Detection is heuristic (long thin horizontal strokes, tracked line by line
+across narrow vertical strips). Cross-check suspicious values against the
+staff lines in homr_internals.json (omr-detect --staves).
+Give --pitch the CENTRE OF THE NOTEHEAD as you measured it in the image:
+homr's imgpos comments are only approximate (often a space or more off in y).
+"""
+
+import argparse
+import sys
+
+sys.path.insert(0, "/opt/omr-tools")
+import omrlib  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image")
+    ap.add_argument("--step", type=int, default=40, help="x spacing of printed samples (px)")
+    ap.add_argument("--pitch", nargs=2, type=float, metavar=("X", "Y"))
+    ap.add_argument("--clef", choices=sorted(omrlib.BOTTOM_LINE))
+    a = ap.parse_args()
+
+    gray = omrlib.load_gray(a.image, denoise=False)
+    systems = omrlib.detect_staves(gray)
+    if not systems:
+        print("no staves detected", file=sys.stderr)
+        return 1
+
+    if a.pitch:
+        if not a.clef:
+            print("--pitch needs --clef", file=sys.stderr)
+            return 2
+        x, y = a.pitch
+        k = omrlib.nearest_system(systems, x, y)
+        ls = omrlib.lines_at(systems[k], x)
+        half = (ls[0] - ls[4]) / 8  # half a staff space
+        pos = (ls[0] - y) / half
+        n = round(pos)
+        kind = "line" if n % 2 == 0 else "space"
+        name = omrlib.staff_position_name(a.clef, n)
+        where = f"L{n // 2 + 1}" if kind == "line" and 0 <= n <= 8 else (
+            "ledger/space outside staff" if not 0 <= n <= 8 else f"between L{n // 2 + 1} and L{n // 2 + 2}")
+        print(f"system {k + 1}: at x={x:g} lines L1..L5 at y = " + ", ".join(f"{v:.1f}" for v in ls))
+        print(f"y={y:g} is {pos:+.2f} half-spaces above L1 -> position {n:+d} ({kind}; {where})")
+        print(f"{a.clef} clef: {name}   (key signature / accidentals NOT applied)")
+        if omrlib.extrapolated(systems[k], x):
+            print(f"warning: lines were only measured for x in [{systems[k]['x_min']}, {systems[k]['x_max']}]; "
+                  f"values at x={x:g} are extrapolated along the end slope.")
+        if abs(pos - n) > 0.3:
+            print("warning: y is far from any line/space centre; re-measure the notehead centre")
+        return 0
+
+    for k, s in enumerate(systems, 1):
+        xs = [x for x, _ in s["samples"]]
+        print(f"system {k}: detected from x={xs[0]} to x={xs[-1]}  (L1 = bottom line)")
+        print("     x |    L1     L2     L3     L4     L5 | spacing")
+        nxt = xs[0]
+        for x in range(xs[0], xs[-1] + 1):
+            if x < nxt:
+                continue
+            ls = omrlib.lines_at(s, x)
+            print(f"  {x:4d} | " + " ".join(f"{v:6.1f}" for v in ls) + f" | {(ls[0] - ls[4]) / 4:5.1f}")
+            nxt = x + a.step
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

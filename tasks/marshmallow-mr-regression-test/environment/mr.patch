@@ -1,0 +1,303 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 2c2b60c..c02660f 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -1,6 +1,19 @@
+ Changelog
+ =========
+ 
++4.4.0 (unreleased)
++------------------
++
++Features:
++
++- Dotted attribute paths can index into lists and tuples,
++  e.g. ``fields.String(attribute="items.0.name")``.
++
++Other changes:
++
++- ``get_value`` and ``set_value`` moved to ``marshmallow._access``;
++  ``marshmallow.utils`` still re-exports them.
++
+ 4.3.1 (2026-08-08)
+ ------------------
+ 
+diff --git a/src/marshmallow/_access.py b/src/marshmallow/_access.py
+new file mode 100644
+index 0000000..2d139c4
+--- /dev/null
++++ b/src/marshmallow/_access.py
+@@ -0,0 +1,78 @@
++"""Helpers for reading and writing values on objects by key or dotted path.
++
++``get_value`` and ``set_value`` used to live in :mod:`marshmallow.utils`,
++which still re-exports them.
++"""
++
++from __future__ import annotations
++
++import typing
++from collections.abc import Mapping, Sequence
++
++from marshmallow.constants import missing
++
++
++def get_value(obj, key: int | str, default=missing):
++    """Helper for pulling a keyed value off various types of objects. Fields use
++    this method by default to access attributes of the source object. For object `x`
++    and attribute `i`, this method first tries to access `x[i]`, and then falls back to
++    `x.i` if an exception is raised.
++
++    .. warning::
++        If an object `x` does not raise an exception when `x[i]` does not exist,
++        `get_value` will never check the value `x.i`. Consider overriding
++        `marshmallow.fields.Field.get_value` in this case.
++    """
++    if not isinstance(key, int) and "." in key:
++        return _get_value_for_keys(obj, key.split("."), default)
++    return _get_value_for_key(obj, key, default)
++
++
++def _get_value_for_keys(obj, keys, default):
++    if len(keys) == 1:
++        return _get_value_for_key(obj, keys[0], default)
++    return _get_value_for_keys(
++        _get_value_for_key(obj, keys[0], default), keys[1:], default
++    )
++
++
++def _is_list_like(obj) -> bool:
++    return isinstance(obj, Sequence) and not isinstance(obj, (str, bytes))
++
++
++def _get_value_for_key(obj, key, default):
++    if isinstance(key, str) and key.isdigit() and _is_list_like(obj):
++        # Dotted paths can index into lists and tuples, e.g. "items.0.name".
++        try:
++            return obj[int(key)]
++        except IndexError:
++            return default
++    if isinstance(obj, Mapping) or (isinstance(key, int) and hasattr(obj, "__getitem__")):
++        try:
++            return obj[key]
++        except (KeyError, IndexError, TypeError, AttributeError):
++            pass
++    return getattr(obj, key, default)
++
++
++def set_value(dct: dict[str, typing.Any], key: str, value: typing.Any):
++    """Set a value in a dict. If `key` contains a '.', it is assumed
++    be a path (i.e. dot-delimited string) to the value's location.
++
++    ::
++
++        >>> d = {}
++        >>> set_value(d, 'foo.bar', 42)
++        >>> d
++        {'foo': {'bar': 42}}
++    """
++    if "." in key:
++        head, rest = key.split(".", 1)
++        target = dct.setdefault(head, {})
++        if not isinstance(target, dict):
++            raise ValueError(
++                f"Cannot set {key} in {head} due to existing value: {target}"
++            )
++        set_value(target, rest, value)
++    else:
++        dct[key] = value
+diff --git a/src/marshmallow/fields.py b/src/marshmallow/fields.py
+index c6e71f7..30b30c5 100644
+--- a/src/marshmallow/fields.py
++++ b/src/marshmallow/fields.py
+@@ -7,6 +7,7 @@ import copy
+ import datetime as dt
+ import decimal
+ import email.utils
++import functools
+ import ipaddress
+ import math
+ import numbers
+@@ -302,6 +303,14 @@ class Field(typing.Generic[_InternalT]):
+             msg = msg.format(**kwargs)
+         return ValidationError(msg)
+ 
++    @staticmethod
++    def _resolve_default(default: typing.Any) -> typing.Any:
++        return default() if callable(default) else default
++
++    @functools.cached_property
++    def _load_default_value(self) -> typing.Any:
++        return self._resolve_default(self.load_default)
++
+     def _validate_missing(self, value: typing.Any) -> None:
+         """Validate missing values. Raise a :exc:`ValidationError` if
+         `value` should be considered missing.
+@@ -329,12 +338,12 @@ class Field(typing.Generic[_InternalT]):
+         :param kwargs: Field-specific keyword arguments.
+         """
+         if self._CHECK_ATTRIBUTE:
+-            value = self.get_value(obj, attr, accessor=accessor)
+-            if value is missing_:
+-                default = self.dump_default
+-                value = default() if callable(default) else default
+-            if value is missing_:
+-                return value
++            if self.get_value(obj, attr, accessor=accessor) is missing_:
++                value = self._resolve_default(self.dump_default)
++                if value is missing_:
++                    return value
++            else:
++                value = self.get_value(obj, attr, accessor=accessor)
+         else:
+             value = None
+         return self._serialize(value, attr, obj, **kwargs)
+@@ -379,8 +388,7 @@ class Field(typing.Generic[_InternalT]):
+         # deserialized value
+         self._validate_missing(value)
+         if value is missing_:
+-            _miss = self.load_default
+-            return _miss() if callable(_miss) else _miss
++            return self._load_default_value
+ 
+         # Apply pre_load functions
+         for func in self.pre_load:
+diff --git a/src/marshmallow/schema.py b/src/marshmallow/schema.py
+index 8024dfe..ee2d5b7 100644
+--- a/src/marshmallow/schema.py
++++ b/src/marshmallow/schema.py
+@@ -687,7 +687,15 @@ class Schema(metaclass=SchemaMeta):
+                 if value is not missing:
+                     key = field_obj.attribute or attr_name
+                     set_value(ret_d, key, value)
+-            if unknown != EXCLUDE:
++            if unknown == INCLUDE:
++                # Whatever is left after removing the known keys is unknown.
++                for field_name, field_obj in self.load_fields.items():
++                    data.pop(
++                        field_obj.data_key if field_obj.data_key is not None else field_name,
++                        None,
++                    )
++                ret_d.update(data)
++            elif unknown != EXCLUDE:
+                 fields = {
+                     field_obj.data_key if field_obj.data_key is not None else field_name
+                     for field_name, field_obj in self.load_fields.items()
+diff --git a/src/marshmallow/utils.py b/src/marshmallow/utils.py
+index bda3c06..4798471 100644
+--- a/src/marshmallow/utils.py
++++ b/src/marshmallow/utils.py
+@@ -5,8 +5,9 @@ from __future__ import annotations
+ import datetime as dt
+ import inspect
+ import typing
+-from collections.abc import Mapping, Sequence
++from collections.abc import Mapping, Sequence, Set
+ 
++from marshmallow._access import get_value, set_value  # noqa: F401 (re-exported)
+ from marshmallow.constants import missing
+ 
+ 
+@@ -27,7 +28,7 @@ def is_sequence_but_not_string(obj) -> typing.TypeGuard[Sequence]:
+ 
+ def is_collection(obj) -> typing.TypeGuard[typing.Iterable]:
+     """Return True if ``obj`` is a collection type, e.g list, tuple, queryset."""
+-    return is_iterable_but_not_string(obj) and not isinstance(obj, Mapping)
++    return is_sequence_but_not_string(obj) or isinstance(obj, Set)
+ 
+ 
+ # https://stackoverflow.com/a/27596917
+@@ -91,66 +92,6 @@ def pluck(dictlist: list[dict[str, typing.Any]], key: str):
+     return [d[key] for d in dictlist]
+ 
+ 
+-# Various utilities for pulling keyed values from objects
+-
+-
+-def get_value(obj, key: int | str, default=missing):
+-    """Helper for pulling a keyed value off various types of objects. Fields use
+-    this method by default to access attributes of the source object. For object `x`
+-    and attribute `i`, this method first tries to access `x[i]`, and then falls back to
+-    `x.i` if an exception is raised.
+-
+-    .. warning::
+-        If an object `x` does not raise an exception when `x[i]` does not exist,
+-        `get_value` will never check the value `x.i`. Consider overriding
+-        `marshmallow.fields.Field.get_value` in this case.
+-    """
+-    if not isinstance(key, int) and "." in key:
+-        return _get_value_for_keys(obj, key.split("."), default)
+-    return _get_value_for_key(obj, key, default)
+-
+-
+-def _get_value_for_keys(obj, keys, default):
+-    if len(keys) == 1:
+-        return _get_value_for_key(obj, keys[0], default)
+-    return _get_value_for_keys(
+-        _get_value_for_key(obj, keys[0], default), keys[1:], default
+-    )
+-
+-
+-def _get_value_for_key(obj, key, default):
+-    if not hasattr(obj, "__getitem__"):
+-        return getattr(obj, key, default)
+-
+-    try:
+-        return obj[key]
+-    except (KeyError, IndexError, TypeError, AttributeError):
+-        return getattr(obj, key, default)
+-
+-
+-def set_value(dct: dict[str, typing.Any], key: str, value: typing.Any):
+-    """Set a value in a dict. If `key` contains a '.', it is assumed
+-    be a path (i.e. dot-delimited string) to the value's location.
+-
+-    ::
+-
+-        >>> d = {}
+-        >>> set_value(d, 'foo.bar', 42)
+-        >>> d
+-        {'foo': {'bar': 42}}
+-    """
+-    if "." in key:
+-        head, rest = key.split(".", 1)
+-        target = dct.setdefault(head, {})
+-        if not isinstance(target, dict):
+-            raise ValueError(
+-                f"Cannot set {key} in {head} due to existing value: {target}"
+-            )
+-        set_value(target, rest, value)
+-    else:
+-        dct[key] = value
+-
+-
+ def callable_or_raise(obj):
+     """Check that an object is callable, else raise a :exc:`TypeError`."""
+     if not callable(obj):
+diff --git a/tests/test_utils.py b/tests/test_utils.py
+index 26c12f6..146e466 100644
+--- a/tests/test_utils.py
++++ b/tests/test_utils.py
+@@ -69,6 +69,22 @@ def test_get_value_from_dict():
+     assert utils.get_value(d, "keys") == ["baz", "quux"]
+ 
+ 
++def test_get_value_with_list_index_in_dotted_path():
++    obj = {"items": [{"name": "a"}, {"name": "b"}], "pair": ("x", "y")}
++    assert utils.get_value(obj, "items.0.name") == "a"
++    assert utils.get_value(obj, "items.1.name") == "b"
++    assert utils.get_value(obj, "pair.1") == "y"
++    assert utils.get_value(obj, "items.5.name", default=None) is None
++
++
++def test_schema_dump_with_list_index_attribute():
++    class OrderSchema(Schema):
++        first_item = fields.String(attribute="items.0.name")
++
++    order = {"items": [{"name": "widget"}, {"name": "gadget"}]}
++    assert OrderSchema().dump(order) == {"first_item": "widget"}
++
++
+ def test_get_value():
+     lst = [1, 2, 3]
+     assert utils.get_value(lst, 1) == 2

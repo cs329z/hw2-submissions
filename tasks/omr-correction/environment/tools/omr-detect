@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""omr-detect: query homr's internal evidence for a score (homr_internals.json).
+
+usage: omr-detect SCORE_DIR_OR_JSON [--system N] [--x X0 X1] [--y Y0 Y1]
+                  [--class C[,C...]] [--near X Y R] [--json]
+       omr-detect SCORE_DIR_OR_JSON --decoder [--system N] [--uncertain P] [--json]
+       omr-detect SCORE_DIR_OR_JSON --staves [--system N]
+
+homr works in two stages, and this file records what each stage saw when
+homr produced homr_output.musicxml:
+
+1. Segmentation (default view). homr's segmentation network marks pixels as
+   notehead, stem_or_rest or clef_key_or_accidental (key signatures and
+   accidentals are both in that class; it never says which accidental).
+   Each connected blob is one record with a box in score.png pixels; homr's
+   own bar-line detections are class bar_line. Like any detector it misses
+   faint symbols, splits strokes that staff lines cross, merges neighbours
+   and picks up specks. Text, dots, ties/slurs and tuplet numbers are not
+   segmented.
+2. Decoder (--decoder). homr's transformer reads each system and emits one
+   symbol per step: rhythm token (clef_G2, keySignature_-3, timeSignature/4,
+   note_8, note_4., rest_4, barline, ...; tuplet notes look like note_12 for
+   a triplet eighth), pitch (e.g. C5) and lift (accidental: # b N, _ = none).
+   For each it records the decoder's top-3 choices with probabilities.
+   These are homr's own confidences: low ones often mark its mistakes, but
+   it is also often confidently wrong. Probabilities top out near 0.90.
+   "pos" is the approximate image position homr also writes as imgpos.
+
+  --staves        homr's staff-line grid per system (bottom line L1 first)
+  --uncertain P   with --decoder: only symbols where some head's top choice
+                  is below P
+  --json          one JSON record per line, for your own scripts
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+def load(src: str) -> dict:
+    p = Path(src)
+    if p.is_dir():
+        p = p / "homr_internals.json"
+    return json.loads(p.read_text())
+
+
+def fmt_tok(t: dict) -> str:
+    s = t["rhythm"]
+    if t["pitch"] not in (".", "_"):
+        s += " " + t["pitch"] + ("" if t["lift"] in (".", "_") else t["lift"])
+    return s
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("src")
+    ap.add_argument("--system", type=int)
+    ap.add_argument("--x", nargs=2, type=float)
+    ap.add_argument("--y", nargs=2, type=float)
+    ap.add_argument("--class", dest="cls")
+    ap.add_argument("--near", nargs=3, type=float, metavar=("X", "Y", "R"))
+    ap.add_argument("--decoder", action="store_true")
+    ap.add_argument("--uncertain", type=float)
+    ap.add_argument("--staves", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    d = load(a.src)
+
+    if a.staves:
+        print(f"image {d['image_size'][0]}x{d['image_size'][1]}")
+        for st in d["staves"]:
+            if a.system and st["system"] != a.system:
+                continue
+            print(f"system {st['system']}:")
+            for li, line in enumerate(st["lines_bottom_to_top"], 1):
+                pts = line[:: max(1, len(line) // 8)] + [line[-1]]
+                print(f"  L{li}: " + " ".join(f"({x:.0f},{y:.1f})" for x, y in pts))
+        return 0
+
+    if a.decoder:
+        n = 0
+        for sysrec in d["decoder"]:
+            if a.system and sysrec["system"] != a.system:
+                continue
+            if not a.json:
+                print(f"system {sysrec['system']}:")
+            for t in sysrec["symbols"]:
+                top = t["top3"]
+                if a.uncertain is not None and all(v[0][1] >= a.uncertain for v in top.values()):
+                    continue
+                n += 1
+                if a.json:
+                    print(json.dumps({"system": sysrec["system"], **t}))
+                    continue
+                pos = "" if t["pos"] is None else f"({t['pos'][0]:.0f},{t['pos'][1]:.0f})"
+                alts = []
+                for head in ("rhythm", "pitch", "lift"):
+                    ch = [f"{lab}:{p:.2f}" for lab, p in top[head] if p >= 0.01]
+                    if len(ch) > 1 or (ch and top[head][0][1] < 0.85):
+                        alts.append(f"{head} " + " ".join(ch))
+                print(f"  {t['i']:3d} {fmt_tok(t):24s} {pos:12s} {'; '.join(alts)}")
+        if not a.json:
+            print(f"({n} symbols)")
+        return 0
+
+    classes = set(a.cls.split(",")) if a.cls else None
+    rows = []
+    for r in d["segments"]:
+        x0, y0, x1, y1 = r["box"]
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        if a.system and r["system"] != a.system:
+            continue
+        if classes and r["class"] not in classes:
+            continue
+        if a.x and not (a.x[0] <= cx <= a.x[1]):
+            continue
+        if a.y and not (a.y[0] <= cy <= a.y[1]):
+            continue
+        if a.near and ((cx - a.near[0]) ** 2 + (cy - a.near[1]) ** 2) ** 0.5 > a.near[2]:
+            continue
+        rows.append({**r, "cx": round(cx, 1), "cy": round(cy, 1)})
+    if a.json:
+        for r in rows:
+            print(json.dumps(r))
+        return 0
+    print("  id sys class                   box (x0 y0 x1 y1)            centre (cx cy)")
+    for r in rows:
+        b = r["box"]
+        print(f"{r['id']:4d} {r['system']:3d} {r['class']:23s} {b[0]:6.1f} {b[1]:6.1f} {b[2]:6.1f} {b[3]:6.1f}   "
+              f"{r['cx']:6.1f} {r['cy']:6.1f}")
+    print(f"({len(rows)} segments)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

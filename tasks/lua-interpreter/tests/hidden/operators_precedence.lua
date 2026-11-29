@@ -1,0 +1,11 @@
+print(-2 ^ 2, 2 ^ 3 ^ 2, -2 ^ -2, (-2) ^ 2)
+print(1 + 2 * 3 - 4 / 2, (1 + 2) * 3, 7 // 2 * 2 + 7 % 2)
+print("a" .. "b" .. "c" == "abc", 1 .. 2 .. 3, "x" .. 1 + 2)
+print(1 < 2 == true, not 1 == 2, not (1 == 2), #"abc" + 1, -#"ab")
+print(2 ^ -1 * 4, - - 3, - -3, ~ ~ 5, not not nil)
+print(1 << 2 + 1, 1 + 1 << 2, 6 & 3 | 8, 5 ~ 1 & 3, 3 | 4 == 7)
+print(true and false or "default", nil and nil or "fallback", 1 or error("not evaluated"))
+print("10" + 5 .. "", 2 * "3" .. "!", 10 - -2)
+local t = {f = function() return 2 end}
+print(t.f() ^ 2, -t.f(), #{1, 2, 3} * 2)
+print(3 % -2, -3 % 2, 3.5 % -2, -2 ^ 0.5 < 0)
