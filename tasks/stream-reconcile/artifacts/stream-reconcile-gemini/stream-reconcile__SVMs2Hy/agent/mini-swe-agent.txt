@@ -1,0 +1,4065 @@
+This is mini-swe-agent version 2.4.6.
+Check the v2 migration guide at https://klieret.short.gy/mini-v2-migration
+Loading global config from '/root/.config/mini-swe-agent/.env'
+Warning: Input is not a terminal (fd=0).
+Building agent config from specs: 
+['/root/.local/share/uv/tools/mini-swe-agent/lib/python3.12/site-packages/minisw
+eagent/config/mini.yaml']
+
+System:
+You are a helpful assistant that can interact with a computer.
+
+User:
+Please solve this issue: # Repair the inventory stream reconciler
+
+Our warehouse consumes an at-least-once event stream into a SQLite inventory 
+projection.
+After a consumer restart, stock sometimes doubles; late events can also erase 
+newer stock.
+Repair the Python package in `/app/reconcile` so replay and restart are safe.
+
+Read `docs/contract.md` for the complete event, transaction, and API contract, 
+and
+inspect the existing schema and public regression test. Preserve the public 
+functions
+`initialize(connection)`, `apply_batch(connection, events)`, and 
+`snapshot(connection)`
+exported from `reconcile`. You may change implementation and add schema objects,
+but
+existing v1 databases must upgrade without losing their stored events or 
+checkpoints.
+Use Python's standard library only. Tests call the API with ordinary 
+`sqlite3.Connection`
+objects, including file-backed databases reopened in a new process.
+
+The deliverable is the repaired package, not precomputed output. Validate it 
+with
+`python -m unittest discover -s tests -v` and your own regression cases. Hidden 
+tests
+exercise the documented contract with different IDs, event orders, and batch 
+boundaries.
+
+
+You can execute bash commands and edit files to implement the necessary changes.
+
+## Recommended Workflow
+
+This workflow should be done step-by-step so that you can iterate on your 
+changes and any possible problems.
+
+1. Analyze the codebase by finding and reading relevant files
+2. Create a script to reproduce the issue
+3. Edit the source code to resolve the issue
+4. Verify your fix works by running your script again
+5. Test edge cases to ensure your fix is robust
+6. Submit your changes and finish your work by issuing the following command: 
+`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+   Do not combine it with any other command. <important>After this command, you 
+cannot continue working on this task.</important>
+
+## Command Execution Rules
+
+You are operating in an environment where
+
+1. You issue at least one command
+2. The system executes the command(s) in a subshell
+3. You see the result(s)
+4. You write your next command(s)
+
+Each response should include:
+
+1. **Reasoning text** where you explain your analysis and plan
+2. At least one tool call with your command
+
+**CRITICAL REQUIREMENTS:**
+
+- Your response SHOULD include reasoning text explaining what you're doing
+- Your response MUST include AT LEAST ONE bash tool call
+- Directory or environment variable changes are not persistent. Every action is 
+executed in a new subshell.
+- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd 
+/path/to/working/dir && ...` or write/load environment variables from files
+- Submit your changes and finish your work by issuing the following command: 
+`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+  Do not combine it with any other command. <important>After this command, you 
+cannot continue working on this task.</important>
+
+Example of a CORRECT response:
+<example_response>
+I need to understand the structure of the repository first. Let me check what 
+files are in the current directory to get a better understanding of the 
+codebase.
+
+[Makes bash tool call with {"command": "ls -la"} as arguments]
+</example_response>
+
+<system_information>
+Linux 7.0.12-linuxkit #1 SMP PREEMPT Thu Aug 27 14:02:21 UTC 2026 aarch64
+</system_information>
+
+## Useful command examples
+
+### Create a new file:
+
+```bash
+cat <<'EOF' > newfile.py
+import numpy as np
+hello = "world"
+print(hello)
+EOF
+```
+
+### Edit files with sed:```bash
+# Replace all occurrences
+sed -i 's/old_string/new_string/g' filename.py
+
+# Replace only first occurrence
+sed -i 's/old_string/new_string/' filename.py
+
+# Replace first occurrence on line 1
+sed -i '1s/old_string/new_string/' filename.py
+
+# Replace all occurrences in lines 1-10
+sed -i '1,10s/old_string/new_string/g' filename.py
+```
+
+### View file content:
+
+```bash
+# View specific lines with numbers
+nl -ba filename.py | sed -n '10,20p'
+```
+
+### Any other command you want to run
+
+```bash
+anything
+```
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 1, $0.00):
+```
+pwd && ls -la && ls -la /app
+```
+
+Tool:
+<returncode>
+0
+<output>
+/app
+total 20
+drwxr-xr-x 1 root root 4096 Nov 24 06:54 .
+drwxr-xr-x 1 root root 4096 Nov 24 07:21 ..
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 docs
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 reconcile
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 tests
+total 20
+drwxr-xr-x 1 root root 4096 Nov 24 06:54 .
+drwxr-xr-x 1 root root 4096 Nov 24 07:21 ..
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 docs
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 reconcile
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 tests
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 2, $0.00):
+```
+cat docs/contract.md
+```
+
+Tool:
+<returncode>
+0
+<output>
+# Inventory projection contract
+
+## Event stream
+
+An event is a dictionary with exactly these fields (extra fields are ignored):
+`event_id` (nonempty string), `sku` (nonempty string), `partition` (nonempty 
+string),
+`offset` (nonnegative integer), `version` (nonnegative integer), `kind` (`set`, 
+`add`,
+or `delete`), and `quantity` (integer for set/add; null for delete).
+Booleans are not integers for this contract. Signed quantities are allowed; 
+there
+is no nonnegative-stock constraint. Quantities, versions, and offsets fit signed
+32-bit integers. Missing/invalid fields raise ValueError. Do not mutate input 
+objects.
+
+An event ID identifies immutable semantic content: all seven fields above. An 
+exact
+redelivery is a no-op, even after restart or in the same batch. Reusing an ID 
+with
+different semantic content is a ValueError. Extra fields and dictionary key 
+order
+do not affect identity. Each `(partition, offset)` also identifies one immutable
+event; two different IDs at that position are a ValueError. Offset gaps are 
+legal,
+and previously unseen events below a checkpoint must still be ingested.
+
+## Materialized inventory
+
+For each SKU, replay all distinct stored events sorted ascending by
+`(version, event_id)` (Python string ordering breaks version ties). This 
+ordering
+is independent of arrival order, partition, offsets, and batch boundaries.
+Start absent with quantity zero. `set` makes the SKU present with that quantity;
+`add` adds to its current quantity and makes it present (also after a delete);
+`delete` makes it absent and resets its quantity to zero. An absent SKU must not
+appear in the snapshot, while a present SKU with quantity zero must appear.
+
+## Public API and transactions
+
+`initialize(conn) -> None`: idempotently create or upgrade the database. If the
+database has the v1 schema in `schema.py`, preserve all existing 
+events/checkpoints
+and rebuild inventory from the stored events using the rules above. Both fresh 
+and
+upgraded databases must obey uniqueness rules on future ingestion. Existing v1
+data is valid and has no duplicate IDs or stream positions. Initialization must
+not commit unrelated changes belonging to a caller's existing transaction.
+
+`apply_batch(conn, events) -> dict`: consume an iterable (possibly a one-shot
+generator). Return `{"accepted": N, "duplicates": D}` counting first occurrences
+and exact redeliveries in this invocation. Process the entire batch atomically:
+any invalid/conflicting event or iteration exception must leave events, 
+inventory,
+and checkpoints exactly as they were before this call. Propagate iteration
+exceptions unchanged. A rejected batch must leave the connection usable.
+If no transaction was active on entry, commit success so another connection can
+observe it. If called inside an existing transaction, do not commit or roll back
+the caller's other work; a later caller rollback must undo this batch too.
+
+`snapshot(conn) -> dict`: return `{"inventory": {sku: quantity, ...},
+"checkpoints": {partition: max_offset_seen, ...}}`. Checkpoints are high-water
+marks, NOT evidence that every smaller offset has arrived. Snapshot must not
+change the database. Snapshot contents must persist across closing/reopening the
+database and across process boundaries. The `events`, `inventory`, and
+`checkpoints` tables retain their v1 columns for compatibility with diagnostics.
+
+No network, third-party dependencies, background services, or wall-clock timing
+are needed. Tests use sequential calls; concurrent writer performance is out of 
+scope.
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 3, $0.00):
+```
+ls -la reconcile tests
+```
+
+Tool:
+<returncode>
+0
+<output>
+reconcile:
+total 20
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 .
+drwxr-xr-x 1 root root 4096 Nov 24 06:54 ..
+-rw-r--r-- 1 root root  107 Nov 24 06:50 __init__.py
+-rw-r--r-- 1 root root 1621 Nov 24 06:50 engine.py
+-rw-r--r-- 1 root root  412 Nov 24 06:50 schema.py
+
+tests:
+total 12
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 .
+drwxr-xr-x 1 root root 4096 Nov 24 06:54 ..
+-rw-r--r-- 1 root root  782 Nov 24 06:50 test_smoke.py
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 4, $0.00):
+```
+cat reconcile/__init__.py reconcile/schema.py reconcile/engine.py 
+tests/test_smoke.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+from .engine import initialize, apply_batch, snapshot
+
+__all__ = ['initialize', 'apply_batch', 'snapshot']
+V1_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT NULL,
+    offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL,
+    quantity INTEGER
+);
+CREATE TABLE IF NOT EXISTS inventory (sku TEXT PRIMARY KEY, quantity INTEGER NOT
+NULL);
+CREATE TABLE IF NOT EXISTS checkpoints (partition TEXT PRIMARY KEY, offset 
+INTEGER NOT NULL);
+'''
+from .schema import V1_SCHEMA
+
+
+def initialize(conn):
+    conn.executescript(V1_SCHEMA)
+
+
+def apply_batch(conn, events):
+    accepted = duplicates = 0
+    for event in events:
+        prior = conn.execute('SELECT offset FROM checkpoints WHERE partition=?',
+                             (event['partition'],)).fetchone()
+        if prior and event['offset'] <= prior[0]:
+            duplicates += 1
+            continue
+        conn.execute('INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?, ?, 
+?)',
+                     tuple(event[k] for k in ('event_id', 'sku', 'partition', 
+'offset',
+                                              'version', 'kind', 'quantity')))
+        current = conn.execute('SELECT quantity FROM inventory WHERE sku=?',
+                               (event['sku'],)).fetchone()
+        quantity = current[0] if current else 0
+        if event['kind'] == 'delete':
+            conn.execute('DELETE FROM inventory WHERE sku=?', (event['sku'],))
+        else:
+            quantity = event['quantity'] if event['kind'] == 'set' else quantity
++ event['quantity']
+            conn.execute('INSERT OR REPLACE INTO inventory VALUES (?, ?)', 
+(event['sku'], quantity))
+        conn.execute('INSERT OR REPLACE INTO checkpoints VALUES (?, ?)',
+                     (event['partition'], event['offset']))
+        conn.commit()
+        accepted += 1
+    return {'accepted': accepted, 'duplicates': duplicates}
+
+
+def snapshot(conn):
+    return {'inventory': dict(conn.execute('SELECT sku, quantity FROM 
+inventory')),
+            'checkpoints': dict(conn.execute('SELECT partition, offset FROM 
+checkpoints'))}
+import sqlite3
+import unittest
+from reconcile import initialize, apply_batch, snapshot
+
+
+class Smoke(unittest.TestCase):
+    def test_reordered_delivery(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            events = [
+                dict(event_id='new', sku='bolt', partition='east', offset=8,
+                     version=2, kind='add', quantity=3),
+                dict(event_id='old', sku='bolt', partition='east', offset=2,
+                     version=1, kind='set', quantity=10),
+            ]
+            self.assertEqual(apply_batch(conn, events), {'accepted': 2, 
+'duplicates': 0})
+            self.assertEqual(snapshot(conn), {'inventory': {'bolt': 13},
+                                             'checkpoints': {'east': 8}})
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 5, $0.00):
+```
+python -m unittest discover -s tests -v
+```
+
+Tool:
+<returncode>
+1
+<output>
+test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery) ... FAIL
+
+======================================================================
+FAIL: test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/app/tests/test_smoke.py", line 16, in test_reordered_delivery
+    self.assertEqual(apply_batch(conn, events), {'accepted': 2, 'duplicates': 
+0})
+AssertionError: {'accepted': 1, 'duplicates': 1} != {'accepted': 2, 
+'duplicates': 0}
+- {'accepted': 1, 'duplicates': 1}
+?              ^                ^
+
++ {'accepted': 2, 'duplicates': 0}
+?              ^                ^
+
+
+----------------------------------------------------------------------
+Ran 1 test in 0.001s
+
+FAILED (failures=1)
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 6, $0.00):
+```
+python3 -c "import sqlite3; conn = sqlite3.connect(':memory:'); 
+print(conn.in_transaction, conn.autocommit if hasattr(conn, 'autocommit') else 
+'no autocommit')"
+```
+
+Tool:
+<returncode>
+0
+<output>
+False -1
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 7, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+print('Initial in_transaction:', conn.in_transaction)
+conn.execute('CREATE TABLE t (x INT)')
+print('After DDL in_transaction:', conn.in_transaction)
+
+# Test savepoint without prior transaction
+conn.execute('SAVEPOINT sp1')
+print('After SAVEPOINT in_transaction:', conn.in_transaction)
+conn.execute('INSERT INTO t VALUES (1)')
+conn.execute('RELEASE SAVEPOINT sp1')
+print('After RELEASE in_transaction:', conn.in_transaction)
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+Initial in_transaction: False
+After DDL in_transaction: False
+After SAVEPOINT in_transaction: True
+After RELEASE in_transaction: False
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 8, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute('CREATE TABLE t (x INT)')
+conn.commit()
+
+# Test 1: Outside transaction
+# We want to know if conn.in_transaction is False
+print('Outside: in_transaction =', conn.in_transaction)
+
+# If caller starts a transaction:
+conn.execute('INSERT INTO t VALUES (100)')
+print('Caller transaction active:', conn.in_transaction)
+conn.execute('SAVEPOINT sp')
+conn.execute('INSERT INTO t VALUES (200)')
+conn.execute('RELEASE SAVEPOINT sp')
+print('After release inside caller transaction, in_transaction =', 
+conn.in_transaction)
+conn.rollback() # caller rolls back
+print('After rollback, rows:', conn.execute('SELECT * FROM t').fetchall())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+Outside: in_transaction = False
+Caller transaction active: True
+After release inside caller transaction, in_transaction = True
+After rollback, rows: []
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 9, $0.00):
+```
+python3 -c "
+import sqlite3
+
+# Test with file-backed db and WAL or default rollback journal
+conn1 = sqlite3.connect('test.db')
+conn1.execute('CREATE TABLE t (x INT)')
+conn1.commit()
+
+# Outside transaction case
+print('conn1 in_tx:', conn1.in_transaction)
+conn1.execute('SAVEPOINT sp')
+conn1.execute('INSERT INTO t VALUES (1)')
+conn1.execute('RELEASE SAVEPOINT sp')
+# Is it committed so conn2 sees it?
+conn2 = sqlite3.connect('test.db')
+print('conn2 sees before commit:', conn2.execute('SELECT * FROM t').fetchall())
+conn1.commit()
+print('conn2 sees after commit:', conn2.execute('SELECT * FROM t').fetchall())
+
+import os
+os.remove('test.db')
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+conn1 in_tx: False
+conn2 sees before commit: [(1,)]
+conn2 sees after commit: [(1,)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 10, $0.00):
+```
+python3 -c "
+import sqlite3
+
+def test_tx(conn):
+    print('conn.in_transaction:', conn.in_transaction)
+
+conn = sqlite3.connect(':memory:')
+test_tx(conn)
+with conn:
+    test_tx(conn)
+    conn.execute('CREATE TABLE t (x)')
+    test_tx(conn)
+    conn.execute('INSERT INTO t VALUES (1)')
+    test_tx(conn)
+test_tx(conn)
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+conn.in_transaction: False
+conn.in_transaction: False
+conn.in_transaction: False
+conn.in_transaction: True
+conn.in_transaction: False
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 11, $0.00):
+```
+python3 -c "
+import sqlite3
+
+def run_test():
+    conn = sqlite3.connect(':memory:')
+    # Case A: caller in transaction
+    conn.execute('CREATE TABLE t (x INT)')
+    conn.commit()
+    conn.execute('INSERT INTO t VALUES (1)') # starts tx
+    in_tx = conn.in_transaction
+    sp_name = 'reconcile_apply'
+    conn.execute(f'SAVEPOINT {sp_name}')
+    try:
+        conn.execute('INSERT INTO t VALUES (2)')
+        conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+        if not in_tx:
+            conn.commit()
+    except Exception:
+        conn.execute(f'ROLLBACK TO SAVEPOINT {sp_name}')
+        conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+        raise
+
+    conn.rollback() # caller rolls back
+    print('Case A (caller rollback):', conn.execute('SELECT * FROM 
+t').fetchall())
+
+    # Case B: caller not in transaction
+    conn.execute('INSERT INTO t VALUES (10)')
+    conn.commit()
+    in_tx = conn.in_transaction
+    conn.execute(f'SAVEPOINT {sp_name}')
+    try:
+        conn.execute('INSERT INTO t VALUES (20)')
+        conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+        if not in_tx:
+            conn.commit()
+    except Exception:
+        conn.execute(f'ROLLBACK TO SAVEPOINT {sp_name}')
+        conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+        raise
+    print('Case B (caller committed):', conn.execute('SELECT * FROM 
+t').fetchall())
+
+    # Case C: failure in batch when caller was in transaction
+    conn.execute('INSERT INTO t VALUES (30)')
+    in_tx = conn.in_transaction
+    conn.execute(f'SAVEPOINT {sp_name}')
+    try:
+        conn.execute('INSERT INTO t VALUES (40)')
+        raise ValueError('batch error')
+        conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+        if not in_tx:
+            conn.commit()
+    except Exception:
+        conn.execute(f'ROLLBACK TO SAVEPOINT {sp_name}')
+        conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+    print('Case C (after batch error, caller still has 30):', 
+conn.execute('SELECT * FROM t').fetchall())
+    conn.commit() # caller commits their 30
+    print('Case C committed:', conn.execute('SELECT * FROM t').fetchall())
+
+run_test()
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+Case A (caller rollback): []
+Case B (caller committed): [(10,), (20,)]
+Case C (after batch error, caller still has 30): [(10,), (20,), (30,)]
+Case C committed: [(10,), (20,), (30,)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 12, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute('CREATE TABLE t (x INT)')
+print('conn.isolation_level:', conn.isolation_level)
+conn.execute('INSERT INTO t VALUES (1)')
+print('in_transaction after insert:', conn.in_transaction)
+
+# What if autocommit mode (isolation_level = None)?
+conn2 = sqlite3.connect(':memory:', isolation_level=None)
+print('conn2 isolation_level:', conn2.isolation_level, 'in_transaction:', 
+conn2.in_transaction)
+conn2.execute('CREATE TABLE t (x INT)')
+print('conn2 in_transaction after DDL:', conn2.in_transaction)
+conn2.execute('SAVEPOINT sp')
+print('conn2 in_transaction after SAVEPOINT:', conn2.in_transaction)
+conn2.execute('INSERT INTO t VALUES (1)')
+conn2.execute('RELEASE SAVEPOINT sp')
+print('conn2 in_transaction after RELEASE:', conn2.in_transaction)
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+conn.isolation_level: 
+in_transaction after insert: True
+conn2 isolation_level: None in_transaction: False
+conn2 in_transaction after DDL: False
+conn2 in_transaction after SAVEPOINT: True
+conn2 in_transaction after RELEASE: False
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 13, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:', isolation_level=None)
+conn.execute('CREATE TABLE t (x INT)')
+conn.execute('BEGIN')
+print('in_transaction after BEGIN:', conn.in_transaction)
+conn.execute('INSERT INTO t VALUES (1)')
+print('in_transaction after INSERT:', conn.in_transaction)
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+in_transaction after BEGIN: True
+in_transaction after INSERT: True
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 14, $0.00):
+```
+python3 -c "
+import sqlite3
+
+def check_int(val):
+    return type(val) is int and -2147483648 <= val <= 2147483647
+
+print('True is int:', isinstance(True, int), type(True) is int)
+print('check_int(0):', check_int(0))
+print('check_int(1):', check_int(1))
+print('check_int(True):', check_int(True))
+print('check_int(False):', check_int(False))
+print('check_int(2**31 - 1):', check_int(2147483647))
+print('check_int(2**31):', check_int(2147483648))
+print('check_int(-2147483648):', check_int(-2147483648))
+print('check_int(-2147483649):', check_int(-2147483649))
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+True is int: True False
+check_int(0): True
+check_int(1): True
+check_int(True): False
+check_int(False): False
+check_int(2**31 - 1): True
+check_int(2**31): False
+check_int(-2147483648): True
+check_int(-2147483649): False
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 15, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+# create v1 schema
+from reconcile.schema import V1_SCHEMA
+conn.executescript(V1_SCHEMA)
+
+# insert some v1 data
+conn.execute('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)', ('e1', 'sku1', 
+'p1', 0, 1, 'set', 10))
+conn.execute('INSERT INTO inventory VALUES (?, ?)', ('sku1', 10))
+conn.execute('INSERT INTO checkpoints VALUES (?, ?)', ('p1', 0))
+
+# Can we create a unique index?
+conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_events_partition_offset ON 
+events (partition, offset)')
+print('Index created successfully!')
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+Index created successfully!
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 16, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+# create v1 schema
+from reconcile.schema import V1_SCHEMA
+conn.executescript(V1_SCHEMA)
+
+# caller starts transaction on another table
+conn.execute('CREATE TABLE caller_table (x INT)')
+conn.commit()
+conn.execute('INSERT INTO caller_table VALUES (42)')
+print('in_transaction before init:', conn.in_transaction)
+
+# Can we run DDL without committing?
+# In SQLite, DDL within a transaction works, but conn.executescript does a 
+commit!
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+in_transaction before init: True
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 17, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute('CREATE TABLE caller (x INT)')
+conn.commit()
+
+conn.execute('INSERT INTO caller VALUES (1)')
+print('in_tx:', conn.in_transaction)
+
+# execute executescript
+conn.executescript('CREATE TABLE t (y INT);')
+print('in_tx after executescript:', conn.in_transaction)
+
+conn.rollback()
+print('caller rows:', conn.execute('SELECT * FROM caller').fetchall())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+in_tx: True
+in_tx after executescript: False
+caller rows: [(1,)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 18, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute('CREATE TABLE caller (x INT)')
+conn.commit()
+
+conn.execute('INSERT INTO caller VALUES (1)')
+print('in_tx:', conn.in_transaction)
+
+conn.execute('SAVEPOINT sp')
+conn.execute('CREATE TABLE t (y INT)')
+conn.execute('RELEASE SAVEPOINT sp')
+print('in_tx after savepoint/ddl:', conn.in_transaction)
+
+conn.rollback()
+print('caller rows:', conn.execute('SELECT * FROM caller').fetchall())
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+in_tx: True
+in_tx after savepoint/ddl: True
+caller rows: []
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 19, $0.00):
+```
+python3 -c "
+events = [
+    (1, 'b', 'add', 5),
+    (1, 'a', 'set', 10),
+]
+# If sorted by (version, event_id):
+events_sorted = sorted(events, key=lambda x: (x[0], x[1]))
+print(events_sorted)
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+[(1, 'a', 'set', 10), (1, 'b', 'add', 5)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 20, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute('CREATE TABLE t (id TEXT, version INT, payload TEXT)')
+conn.execute(\"INSERT INTO t VALUES ('b', 1, 'v1_b')\")
+conn.execute(\"INSERT INTO t VALUES ('a', 1, 'v1_a')\")
+conn.execute(\"INSERT INTO t VALUES ('c', 2, 'v2_c')\")
+conn.execute(\"INSERT INTO t VALUES ('10', 1, 'v1_10')\")
+conn.execute(\"INSERT INTO t VALUES ('2', 1, 'v1_2')\")
+
+res_sql = conn.execute('SELECT id, version FROM t ORDER BY version ASC, id 
+ASC').fetchall()
+print('SQL order:', res_sql)
+
+res_py = sorted(res_sql, key=lambda x: (x[1], x[0]))
+print('Py order:', res_py)
+assert res_sql == res_py, 'Ordering difference between SQL and Python!'
+print('SQL and Py order match!')
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+SQL order: [('10', 1), ('2', 1), ('a', 1), ('b', 1), ('c', 2)]
+Py order: [('10', 1), ('2', 1), ('a', 1), ('b', 1), ('c', 2)]
+SQL and Py order match!
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 21, $0.00):
+```
+python3 -c "
+import sqlite3
+
+chars = [chr(i) for i in range(1, 1000)]
+conn = sqlite3.connect(':memory:')
+conn.execute('CREATE TABLE t (s TEXT)')
+conn.executemany('INSERT INTO t VALUES (?)', [(c,) for c in chars])
+sql_res = [row[0] for row in conn.execute('SELECT s FROM t ORDER BY s 
+ASC').fetchall()]
+py_res = sorted(chars)
+assert sql_res == py_res
+print('Matches across 1000 characters!')
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+Matches across 1000 characters!
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 22, $0.00):
+```
+python3 -c "
+import sqlite3
+
+def run():
+    conn = sqlite3.connect(':memory:')
+    conn.execute('''
+    CREATE TABLE events (
+        event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT NULL,
+        offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL,
+        quantity INTEGER
+    )''')
+    conn.execute('CREATE UNIQUE INDEX idx_events_partition_offset ON events 
+(partition, offset)')
+    conn.execute('CREATE TABLE inventory (sku TEXT PRIMARY KEY, quantity INTEGER
+NOT NULL)')
+    conn.execute('CREATE TABLE checkpoints (partition TEXT PRIMARY KEY, offset 
+INTEGER NOT NULL)')
+
+    # Add some events for sku 'bolt'
+    events = [
+        ('e1', 'bolt', 'p1', 0, 1, 'set', 10),
+        ('e2', 'bolt', 'p1', 1, 2, 'add', 5),
+        ('e3', 'bolt', 'p2', 0, 3, 'delete', None),
+        ('e4', 'bolt', 'p2', 1, 4, 'add', 2),
+    ]
+    conn.executemany('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)', events)
+
+    # Replay for 'bolt'
+    rows = conn.execute('SELECT version, event_id, kind, quantity FROM events 
+WHERE sku=? ORDER BY version ASC, event_id ASC', ('bolt',)).fetchall()
+    present = False
+    qty = 0
+    for v, eid, kind, q in rows:
+        if kind == 'set':
+            present = True
+            qty = q
+        elif kind == 'add':
+            present = True
+            qty += q
+        elif kind == 'delete':
+            present = False
+            qty = 0
+    print('present:', present, 'qty:', qty)
+run()
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+present: True qty: 2
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 23, $0.00):
+```
+cat << 'EOF' > test_validation.py
+def validate_event(event):
+    if not isinstance(event, dict):
+        raise ValueError("Event must be a dict")
+    
+    required_fields = ('event_id', 'sku', 'partition', 'offset', 'version', 
+'kind', 'quantity')
+    for f in required_fields:
+        if f not in event:
+            raise ValueError(f"Missing field {f}")
+            
+    eid = event['event_id']
+    if not isinstance(eid, str) or len(eid) == 0:
+        raise ValueError("event_id must be a nonempty string")
+        
+    sku = event['sku']
+    if not isinstance(sku, str) or len(sku) == 0:
+        raise ValueError("sku must be a nonempty string")
+        
+    partition = event['partition']
+    if not isinstance(partition, str) or len(partition) == 0:
+        raise ValueError("partition must be a nonempty string")
+        
+    offset = event['offset']
+    if type(offset) is not int or offset < 0 or offset > 2147483647:
+        raise ValueError("offset must be a nonnegative 32-bit signed integer")
+        
+    version = event['version']
+    if type(version) is not int or version < 0 or version > 2147483647:
+        raise ValueError("version must be a nonnegative 32-bit signed integer")
+        
+    kind = event['kind']
+    if kind not in ('set', 'add', 'delete'):
+        raise ValueError("kind must be 'set', 'add', or 'delete'")
+        
+    quantity = event['quantity']
+    if kind == 'delete':
+        if quantity is not None:
+            raise ValueError("quantity must be None for delete")
+    else:
+        if type(quantity) is not int or quantity < -2147483648 or quantity > 
+2147483647:
+            raise ValueError("quantity must be a 32-bit signed integer for 
+set/add")
+
+    return (eid, sku, partition, offset, version, kind, quantity)
+
+# Test cases
+def test():
+    valid = {'event_id': 'e1', 'sku': 's1', 'partition': 'p1', 'offset': 0, 
+'version': 0, 'kind': 'set', 'quantity': 5, 'extra': 'ignore'}
+    print('Valid:', validate_event(valid))
+    
+    # booleans
+    for bad in [{'offset': True}, {'version': False}, {'quantity': True}]:
+        e = valid.copy()
+        e.update(bad)
+        try:
+            validate_event(e)
+            assert False, f"Should have failed: {bad}"
+        except ValueError:
+            pass
+    print("Booleans rejected successfully")
+
+    # 32-bit bounds
+    valid_delete = {'event_id': 'e1', 'sku': 's1', 'partition': 'p1', 'offset': 
+0, 'version': 0, 'kind': 'delete', 'quantity': None}
+    print('Valid delete:', validate_event(valid_delete))
+
+    # negative offset/version
+    for bad in [{'offset': -1}, {'version': -1}]:
+        e = valid.copy()
+        e.update(bad)
+        try:
+            validate_event(e)
+            assert False
+        except ValueError:
+            pass
+    print("Negative offset/version rejected")
+
+    # signed 32-bit bounds
+    e = valid.copy()
+    e['quantity'] = -2147483648
+    validate_event(e)
+    e['quantity'] = 2147483647
+    validate_event(e)
+    e['quantity'] = -2147483649
+    try:
+        validate_event(e)
+        assert False
+    except ValueError:
+        pass
+    e['quantity'] = 2147483648
+    try:
+        validate_event(e)
+        assert False
+    except ValueError:
+        pass
+    print("32-bit bounds checked")
+
+test()
+EOF
+python3 test_validation.py
+rm test_validation.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+Valid: ('e1', 's1', 'p1', 0, 0, 'set', 5)
+Booleans rejected successfully
+Valid delete: ('e1', 's1', 'p1', 0, 0, 'delete', None)
+Negative offset/version rejected
+32-bit bounds checked
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 24, $0.00):
+```
+python3 -c "
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute('CREATE TABLE events (event_id TEXT PRIMARY KEY, sku TEXT, 
+partition TEXT, offset INT, version INT, kind TEXT, quantity INT)')
+conn.execute('CREATE UNIQUE INDEX idx_events_partition_offset ON events 
+(partition, offset)')
+
+e1 = ('id1', 'sku1', 'p1', 0, 1, 'set', 10)
+conn.execute('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)', e1)
+
+# Query existing by event_id:
+row_by_id = conn.execute('SELECT event_id, sku, partition, offset, version, 
+kind, quantity FROM events WHERE event_id=?', ('id1',)).fetchone()
+print('row_by_id:', row_by_id)
+assert row_by_id == e1
+
+# Query existing by partition, offset:
+row_by_po = conn.execute('SELECT event_id, sku, partition, offset, version, 
+kind, quantity FROM events WHERE partition=? AND offset=?', ('p1', 
+0)).fetchone()
+print('row_by_po:', row_by_po)
+assert row_by_po == e1
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+row_by_id: ('id1', 'sku1', 'p1', 0, 1, 'set', 10)
+row_by_po: ('id1', 'sku1', 'p1', 0, 1, 'set', 10)
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 25, $0.00):
+```
+cat << 'EOF' > test_db_init.py
+import sqlite3
+from reconcile.schema import V1_SCHEMA
+
+conn = sqlite3.connect(':memory:')
+conn.executescript(V1_SCHEMA)
+conn.execute("INSERT INTO events VALUES ('e1', 's1', 'p1', 0, 1, 'set', 10)")
+conn.execute("INSERT INTO inventory VALUES ('s1', 10)")
+conn.execute("INSERT INTO checkpoints VALUES ('p1', 0)")
+
+# Check existing tables and indexes
+tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE 
+type='table'").fetchall()]
+print("Tables:", tables)
+
+indexes = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE 
+type='index'").fetchall()]
+print("Indexes:", indexes)
+EOF
+python3 test_db_init.py
+rm test_db_init.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+Tables: ['events', 'inventory', 'checkpoints']
+Indexes: ['sqlite_autoindex_events_1', 'sqlite_autoindex_inventory_1', 
+'sqlite_autoindex_checkpoints_1']
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 26, $0.00):
+```
+cat << 'EOF' > test_sp_count.py
+_savepoint_counter = 0
+
+def get_savepoint():
+    global _savepoint_counter
+    _savepoint_counter += 1
+    return f"sp_{_savepoint_counter}"
+
+print(get_savepoint())
+print(get_savepoint())
+EOF
+python3 test_sp_count.py
+rm test_sp_count.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+sp_1
+sp_2
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 27, $0.00):
+```
+cat << 'EOF' > test_rebuild.py
+import sqlite3
+
+def rebuild_sku(conn, sku):
+    rows = conn.execute(
+        "SELECT kind, quantity FROM events WHERE sku=? ORDER BY version ASC, 
+event_id ASC",
+        (sku,)
+    ).fetchall()
+    present = False
+    qty = 0
+    for kind, q in rows:
+        if kind == 'set':
+            present = True
+            qty = q
+        elif kind == 'add':
+            present = True
+            qty += q
+        elif kind == 'delete':
+            present = False
+            qty = 0
+    if present:
+        conn.execute("INSERT OR REPLACE INTO inventory (sku, quantity) VALUES 
+(?, ?)", (sku, qty))
+    else:
+        conn.execute("DELETE FROM inventory WHERE sku=?", (sku,))
+
+def rebuild_all_inventory(conn):
+    skus = [r[0] for r in conn.execute("SELECT DISTINCT sku FROM 
+events").fetchall()]
+    conn.execute("DELETE FROM inventory")
+    for sku in skus:
+        rebuild_sku(conn, sku)
+
+# Let's test this
+conn = sqlite3.connect(':memory:')
+conn.execute("CREATE TABLE events (event_id TEXT PRIMARY KEY, sku TEXT, 
+partition TEXT, offset INT, version INT, kind TEXT, quantity INT)")
+conn.execute("CREATE TABLE inventory (sku TEXT PRIMARY KEY, quantity INT)")
+
+events = [
+    ('e1', 'a', 'p', 0, 1, 'set', 10),
+    ('e2', 'a', 'p', 1, 2, 'add', 5),
+    ('e3', 'b', 'p', 2, 1, 'set', 0),
+    ('e4', 'c', 'p', 3, 1, 'set', 100),
+    ('e5', 'c', 'p', 4, 2, 'delete', None),
+]
+conn.executemany("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)", events)
+rebuild_all_inventory(conn)
+print(dict(conn.execute("SELECT sku, quantity FROM inventory").fetchall()))
+EOF
+python3 test_rebuild.py
+rm test_rebuild.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+{'a': 15, 'b': 0}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 28, $0.00):
+```
+cat << 'EOF' > test_rebuild_checkpoint.py
+import sqlite3
+
+def rebuild_checkpoints(conn):
+    rows = conn.execute("SELECT partition, MAX(offset) FROM events GROUP BY 
+partition").fetchall()
+    for p, max_off in rows:
+        curr = conn.execute("SELECT offset FROM checkpoints WHERE partition=?", 
+(p,)).fetchone()
+        if curr is None:
+            conn.execute("INSERT INTO checkpoints (partition, offset) VALUES (?,
+?)", (p, max_off))
+        elif max_off > curr[0]:
+            conn.execute("UPDATE checkpoints SET offset=? WHERE partition=?", 
+(max_off, p))
+
+conn = sqlite3.connect(':memory:')
+conn.execute("CREATE TABLE events (event_id TEXT PRIMARY KEY, sku TEXT, 
+partition TEXT, offset INT, version INT, kind TEXT, quantity INT)")
+conn.execute("CREATE TABLE checkpoints (partition TEXT PRIMARY KEY, offset 
+INT)")
+
+conn.execute("INSERT INTO checkpoints VALUES ('p1', 5)")
+conn.execute("INSERT INTO events VALUES ('e1', 'a', 'p1', 3, 1, 'set', 1)")
+conn.execute("INSERT INTO events VALUES ('e2', 'a', 'p2', 10, 1, 'set', 1)")
+
+rebuild_checkpoints(conn)
+print(dict(conn.execute("SELECT partition, offset FROM 
+checkpoints").fetchall()))
+EOF
+python3 test_rebuild_checkpoint.py
+rm test_rebuild_checkpoint.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+{'p1': 5, 'p2': 10}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 29, $0.00):
+```
+cat << 'EOF' > test_sp_cleanup.py
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute("CREATE TABLE t (x INT)")
+conn.commit()
+
+# Test 1: Release inside active tx
+conn.execute("INSERT INTO t VALUES (1)")
+conn.execute("SAVEPOINT sp_1")
+conn.execute("INSERT INTO t VALUES (2)")
+conn.execute("RELEASE SAVEPOINT sp_1")
+print("T1 in_transaction:", conn.in_transaction)
+
+# Test 2: Rollback to savepoint then release inside active tx
+conn.execute("SAVEPOINT sp_2")
+conn.execute("INSERT INTO t VALUES (3)")
+conn.execute("ROLLBACK TO SAVEPOINT sp_2")
+conn.execute("RELEASE SAVEPOINT sp_2")
+print("T2 in_transaction:", conn.in_transaction)
+conn.commit()
+print("Committed rows:", conn.execute("SELECT * FROM t").fetchall())
+EOF
+python3 test_sp_cleanup.py
+rm test_sp_cleanup.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+T1 in_transaction: True
+T2 in_transaction: True
+Committed rows: [(1,), (2,)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 30, $0.00):
+```
+cat << 'EOF' > test_sp_caller_no_tx.py
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute("CREATE TABLE t (x INT)")
+conn.commit()
+
+# Test 1: Caller not in tx, savepoint succeeds, release and commit
+print("Start: in_tx =", conn.in_transaction)
+conn.execute("SAVEPOINT sp_1")
+conn.execute("INSERT INTO t VALUES (1)")
+conn.execute("RELEASE SAVEPOINT sp_1")
+print("After release: in_tx =", conn.in_transaction)
+conn.commit()
+print("After commit: in_tx =", conn.in_transaction)
+
+# Test 2: Caller not in tx, savepoint fails, rollback to sp, release, rollback 
+conn
+conn.execute("SAVEPOINT sp_2")
+conn.execute("INSERT INTO t VALUES (2)")
+conn.execute("ROLLBACK TO SAVEPOINT sp_2")
+conn.execute("RELEASE SAVEPOINT sp_2")
+print("After fail release: in_tx =", conn.in_transaction)
+conn.rollback()
+print("After rollback: in_tx =", conn.in_transaction)
+print("Rows in t:", conn.execute("SELECT * FROM t").fetchall())
+EOF
+python3 test_sp_caller_no_tx.py
+rm test_sp_caller_no_tx.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+Start: in_tx = False
+After release: in_tx = False
+After commit: in_tx = False
+After fail release: in_tx = False
+After rollback: in_tx = False
+Rows in t: [(1,)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 31, $0.00):
+```
+cat << 'EOF' > test_sp_caller_in_tx_fail.py
+import sqlite3
+
+conn = sqlite3.connect(':memory:')
+conn.execute("CREATE TABLE t (x INT)")
+conn.commit()
+
+# Caller starts transaction
+conn.execute("INSERT INTO t VALUES (100)")
+print("Start: in_tx =", conn.in_transaction)
+
+# Inner savepoint fails
+conn.execute("SAVEPOINT sp_1")
+conn.execute("INSERT INTO t VALUES (200)")
+conn.execute("ROLLBACK TO SAVEPOINT sp_1")
+conn.execute("RELEASE SAVEPOINT sp_1")
+print("After fail sp release: in_tx =", conn.in_transaction)
+
+# Caller does more work and commits
+conn.execute("INSERT INTO t VALUES (300)")
+conn.commit()
+print("Rows in t:", conn.execute("SELECT * FROM t").fetchall())
+EOF
+python3 test_sp_caller_in_tx_fail.py
+rm test_sp_caller_in_tx_fail.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+Start: in_tx = True
+After fail sp release: in_tx = True
+Rows in t: [(100,), (300,)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 32, $0.00):
+```
+cat reconcile/schema.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+V1_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT NULL,
+    offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL,
+    quantity INTEGER
+);
+CREATE TABLE IF NOT EXISTS inventory (sku TEXT PRIMARY KEY, quantity INTEGER NOT
+NULL);
+CREATE TABLE IF NOT EXISTS checkpoints (partition TEXT PRIMARY KEY, offset 
+INTEGER NOT NULL);
+'''
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 33, $0.00):
+```
+cat << 'EOF' > test_migration_schema.py
+import sqlite3
+from reconcile.schema import V1_SCHEMA
+
+conn = sqlite3.connect(':memory:')
+conn.executescript(V1_SCHEMA)
+conn.execute("INSERT INTO events VALUES ('e1', 'bolt', 'p1', 0, 1, 'set', 10)")
+conn.execute("INSERT INTO inventory VALUES ('bolt', 10)")
+conn.execute("INSERT INTO checkpoints VALUES ('p1', 0)")
+
+# Now check columns of events, inventory, checkpoints
+for table in ['events', 'inventory', 'checkpoints']:
+    cols = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    print(table, [c[1] for c in cols])
+EOF
+python3 test_migration_schema.py
+rm test_migration_schema.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+events ['event_id', 'sku', 'partition', 'offset', 'version', 'kind', 'quantity']
+inventory ['sku', 'quantity']
+checkpoints ['partition', 'offset']
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 34, $0.00):
+```
+cat << 'EOF' > test_idx_migration.py
+import sqlite3
+from reconcile.schema import V1_SCHEMA
+
+conn = sqlite3.connect(':memory:')
+conn.executescript(V1_SCHEMA)
+conn.execute("INSERT INTO events VALUES ('e1', 's1', 'p1', 0, 1, 'set', 10)")
+
+conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_partition_offset ON 
+events (partition, offset)")
+conn.execute("CREATE INDEX IF NOT EXISTS idx_events_sku_version ON events (sku, 
+version, event_id)")
+
+# Try inserting conflicting (p1, 0)
+try:
+    conn.execute("INSERT INTO events VALUES ('e2', 's1', 'p1', 0, 2, 'set', 
+20)")
+    assert False, "Should have failed unique constraint"
+except sqlite3.IntegrityError:
+    print("Partition-offset unique constraint enforced!")
+EOF
+python3 test_idx_migration.py
+rm test_idx_migration.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+Partition-offset unique constraint enforced!
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 35, $0.00):
+```
+cat << 'EOF' > test_init_tx.py
+import sqlite3
+
+def run_init_tx_test():
+    conn = sqlite3.connect(':memory:')
+    conn.execute("CREATE TABLE caller (x INT)")
+    conn.commit()
+
+    # Caller starts transaction
+    conn.execute("INSERT INTO caller VALUES (1)")
+    print("Before init: in_tx =", conn.in_transaction)
+
+    # Initialize inside caller tx
+    # Using savepoint
+    conn.execute("SAVEPOINT sp_init")
+    try:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS events (
+            event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT 
+NULL,
+            offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT 
+NULL,
+            quantity INTEGER
+        )""")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS 
+idx_events_partition_offset ON events (partition, offset)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_sku_version ON 
+events (sku, version, event_id)")
+        conn.execute("CREATE TABLE IF NOT EXISTS inventory (sku TEXT PRIMARY 
+KEY, quantity INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS checkpoints (partition TEXT 
+PRIMARY KEY, offset INTEGER NOT NULL)")
+        conn.execute("RELEASE SAVEPOINT sp_init")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT sp_init")
+        conn.execute("RELEASE SAVEPOINT sp_init")
+        raise
+
+    print("After init: in_tx =", conn.in_transaction)
+    # Caller rolls back
+    conn.rollback()
+    print("After caller rollback: in_tx =", conn.in_transaction)
+    # caller table rows:
+    print("caller rows:", conn.execute("SELECT * FROM caller").fetchall())
+    # events table: does it exist? In sqlite DDL inside rolled back transaction 
+is rolled back!
+    tbls = conn.execute("SELECT name FROM sqlite_master WHERE 
+type='table'").fetchall()
+    print("tables after rollback:", tbls)
+
+run_init_tx_test()
+EOF
+python3 test_init_tx.py
+rm test_init_tx.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+Before init: in_tx = True
+After init: in_tx = True
+After caller rollback: in_tx = False
+caller rows: []
+tables after rollback: [('caller',)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 36, $0.00):
+```
+cat << 'EOF' > test_v1_detect.py
+import sqlite3
+from reconcile.schema import V1_SCHEMA
+
+conn1 = sqlite3.connect(':memory:')
+# Brand new db, not v1
+print("conn1 tables:", conn1.execute("SELECT name FROM sqlite_master WHERE 
+type='table'").fetchall())
+
+conn2 = sqlite3.connect(':memory:')
+conn2.executescript(V1_SCHEMA)
+# v1 db
+tbls = set(r[0] for r in conn2.execute("SELECT name FROM sqlite_master WHERE 
+type='table'").fetchall())
+print("conn2 tables:", tbls)
+EOF
+python3 test_v1_detect.py
+rm test_v1_detect.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+conn1 tables: []
+conn2 tables: {'inventory', 'events', 'checkpoints'}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 37, $0.00):
+```
+cat << 'EOF' > test_v1_migration_logic.py
+import sqlite3
+from reconcile.schema import V1_SCHEMA
+
+conn = sqlite3.connect(':memory:')
+# create v1 database
+conn.executescript(V1_SCHEMA)
+conn.execute("INSERT INTO events VALUES ('e1', 'bolt', 'p1', 0, 1, 'set', 10)")
+conn.execute("INSERT INTO events VALUES ('e2', 'bolt', 'p1', 1, 2, 'add', 5)")
+# Wrong inventory from old buggy logic
+conn.execute("INSERT INTO inventory VALUES ('bolt', 100)")
+conn.execute("INSERT INTO checkpoints VALUES ('p1', 1)")
+
+# Detect v1 schema:
+# table schema_version does not exist, but events exists
+has_schema_version = conn.execute("SELECT 1 FROM sqlite_master WHERE 
+type='table' AND name='_schema_version'").fetchone() is not None
+is_v1 = False
+if not has_schema_version:
+    tables = set(r[0] for r in conn.execute("SELECT name FROM sqlite_master 
+WHERE type='table'").fetchall())
+    if {'events', 'inventory', 'checkpoints'}.issubset(tables):
+        is_v1 = True
+
+print("is_v1:", is_v1)
+
+# Now run migration
+conn.execute("CREATE TABLE IF NOT EXISTS _schema_version (version INTEGER 
+PRIMARY KEY)")
+conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_partition_offset ON 
+events (partition, offset)")
+conn.execute("CREATE INDEX IF NOT EXISTS idx_events_sku_version ON events (sku, 
+version, event_id)")
+
+if is_v1:
+    # rebuild inventory
+    skus = [r[0] for r in conn.execute("SELECT DISTINCT sku FROM 
+events").fetchall()]
+    conn.execute("DELETE FROM inventory")
+    for sku in skus:
+        rows = conn.execute("SELECT kind, quantity FROM events WHERE sku=? ORDER
+BY version ASC, event_id ASC", (sku,)).fetchall()
+        present = False
+        qty = 0
+        for kind, q in rows:
+            if kind == 'set':
+                present = True
+                qty = q
+            elif kind == 'add':
+                present = True
+                qty += q
+            elif kind == 'delete':
+                present = False
+                qty = 0
+        if present:
+            conn.execute("INSERT INTO inventory (sku, quantity) VALUES (?, ?)", 
+(sku, qty))
+
+conn.execute("INSERT OR REPLACE INTO _schema_version VALUES (2)")
+
+print("Inventory after migration:", conn.execute("SELECT * FROM 
+inventory").fetchall())
+EOF
+python3 test_v1_migration_logic.py
+rm test_v1_migration_logic.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+is_v1: True
+Inventory after migration: [('bolt', 15)]
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 38, $0.00):
+```
+cat << 'EOF' > test_empty_batch.py
+import sqlite3
+from reconcile import initialize, apply_batch
+
+conn = sqlite3.connect(':memory:')
+initialize(conn)
+res = apply_batch(conn, [])
+print("Empty batch res:", res)
+EOF
+python3 test_empty_batch.py
+rm test_empty_batch.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+Empty batch res: {'accepted': 0, 'duplicates': 0}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 39, $0.00):
+```
+cat << 'EOF' > reconcile/schema.py
+V1_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT NULL,
+    offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL,
+    quantity INTEGER
+);
+CREATE TABLE IF NOT EXISTS inventory (sku TEXT PRIMARY KEY, quantity INTEGER NOT
+NULL);
+CREATE TABLE IF NOT EXISTS checkpoints (partition TEXT PRIMARY KEY, offset 
+INTEGER NOT NULL);
+'''
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 40, $0.00):
+```
+cat << 'EOF' > reconcile/engine.py
+import sqlite3
+
+_savepoint_counter = 0
+
+
+def _get_savepoint_name():
+    global _savepoint_counter
+    _savepoint_counter += 1
+    return f"sp_reconcile_{_savepoint_counter}"
+
+
+def _validate_event(event):
+    if not isinstance(event, dict):
+        raise ValueError("Event must be a dict")
+
+    for f in ('event_id', 'sku', 'partition', 'offset', 'version', 'kind', 
+'quantity'):
+        if f not in event:
+            raise ValueError(f"Missing required field: {f}")
+
+    event_id = event['event_id']
+    if not isinstance(event_id, str) or len(event_id) == 0:
+        raise ValueError("event_id must be a nonempty string")
+
+    sku = event['sku']
+    if not isinstance(sku, str) or len(sku) == 0:
+        raise ValueError("sku must be a nonempty string")
+
+    partition = event['partition']
+    if not isinstance(partition, str) or len(partition) == 0:
+        raise ValueError("partition must be a nonempty string")
+
+    offset = event['offset']
+    if type(offset) is not int or offset < 0 or offset > 2147483647:
+        raise ValueError("offset must be a nonnegative 32-bit signed integer")
+
+    version = event['version']
+    if type(version) is not int or version < 0 or version > 2147483647:
+        raise ValueError("version must be a nonnegative 32-bit signed integer")
+
+    kind = event['kind']
+    if kind not in ('set', 'add', 'delete'):
+        raise ValueError("kind must be 'set', 'add', or 'delete'")
+
+    quantity = event['quantity']
+    if kind == 'delete':
+        if quantity is not None:
+            raise ValueError("quantity must be None for delete")
+    else:
+        if type(quantity) is not int or quantity < -2147483648 or quantity > 
+2147483647:
+            raise ValueError("quantity must be a 32-bit signed integer for 
+set/add")
+
+    return (event_id, sku, partition, offset, version, kind, quantity)
+
+
+def _rebuild_sku(conn, sku):
+    rows = conn.execute(
+        "SELECT kind, quantity FROM events WHERE sku=? ORDER BY version ASC, 
+event_id ASC",
+        (sku,)
+    ).fetchall()
+    present = False
+    qty = 0
+    for kind, q in rows:
+        if kind == 'set':
+            present = True
+            qty = q
+        elif kind == 'add':
+            present = True
+            qty += q
+        elif kind == 'delete':
+            present = False
+            qty = 0
+
+    if present:
+        conn.execute("INSERT OR REPLACE INTO inventory (sku, quantity) VALUES 
+(?, ?)", (sku, qty))
+    else:
+        conn.execute("DELETE FROM inventory WHERE sku=?", (sku,))
+
+
+def initialize(conn):
+    sp = _get_savepoint_name()
+    in_tx = conn.in_transaction
+    conn.execute(f"SAVEPOINT {sp}")
+    try:
+        tables = set(r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall())
+
+        is_v1 = False
+        if '_schema_version' not in tables and {'events', 'inventory', 
+'checkpoints'}.issubset(tables):
+            is_v1 = True
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS events (
+            event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT 
+NULL,
+            offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT 
+NULL,
+            quantity INTEGER
+        )""")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS 
+idx_events_partition_offset ON events (partition, offset)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_sku_version ON 
+events (sku, version, event_id)")
+        conn.execute("CREATE TABLE IF NOT EXISTS inventory (sku TEXT PRIMARY 
+KEY, quantity INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS checkpoints (partition TEXT 
+PRIMARY KEY, offset INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS _schema_version (version 
+INTEGER PRIMARY KEY)")
+
+        if is_v1:
+            skus = [r[0] for r in conn.execute("SELECT DISTINCT sku FROM 
+events").fetchall()]
+            conn.execute("DELETE FROM inventory")
+            for sku in skus:
+                _rebuild_sku(conn, sku)
+
+        conn.execute("INSERT OR REPLACE INTO _schema_version (version) VALUES 
+(2)")
+
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        if not in_tx:
+            conn.commit()
+    except Exception:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        if not in_tx:
+            conn.rollback()
+        raise
+
+
+def apply_batch(conn, events):
+    sp = _get_savepoint_name()
+    in_tx = conn.in_transaction
+    conn.execute(f"SAVEPOINT {sp}")
+
+    try:
+        accepted = 0
+        duplicates = 0
+        skus_to_rebuild = set()
+        partitions_to_update = {}
+
+        for raw_event in events:
+            event_tuple = _validate_event(raw_event)
+            event_id, sku, partition, offset, version, kind, quantity = 
+event_tuple
+
+            # Check if event_id already exists
+            row_id = conn.execute(
+                "SELECT event_id, sku, partition, offset, version, kind, 
+quantity FROM events WHERE event_id=?",
+                (event_id,)
+            ).fetchone()
+
+            # Check if (partition, offset) already exists
+            row_po = conn.execute(
+                "SELECT event_id, sku, partition, offset, version, kind, 
+quantity FROM events WHERE partition=? AND offset=?",
+                (partition, offset)
+            ).fetchone()
+
+            if row_id is not None:
+                if row_id != event_tuple:
+                    raise ValueError(f"Conflicting event content for event_id 
+{event_id}")
+                if row_po is not None and row_po != event_tuple:
+                    raise ValueError(f"Conflicting event content for partition 
+{partition}, offset {offset}")
+                duplicates += 1
+                continue
+
+            if row_po is not None:
+                raise ValueError(f"Conflicting event_id for partition 
+{partition}, offset {offset}")
+
+            # New event
+            conn.execute(
+                "INSERT INTO events (event_id, sku, partition, offset, version, 
+kind, quantity) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                event_tuple
+            )
+            accepted += 1
+            skus_to_rebuild.add(sku)
+            if partition not in partitions_to_update or offset > 
+partitions_to_update[partition]:
+                partitions_to_update[partition] = offset
+
+        # Rebuild inventory for affected SKUs
+        for sku in skus_to_rebuild:
+            _rebuild_sku(conn, sku)
+
+        # Update checkpoints high-water marks
+        for partition, max_off in partitions_to_update.items():
+            curr = conn.execute(
+                "SELECT offset FROM checkpoints WHERE partition=?",
+                (partition,)
+            ).fetchone()
+            if curr is None:
+                conn.execute(
+                    "INSERT INTO checkpoints (partition, offset) VALUES (?, ?)",
+                    (partition, max_off)
+                )
+            elif max_off > curr[0]:
+                conn.execute(
+                    "UPDATE checkpoints SET offset=? WHERE partition=?",
+                    (max_off, partition)
+                )
+
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        if not in_tx:
+            conn.commit()
+
+        return {"accepted": accepted, "duplicates": duplicates}
+
+    except Exception:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        if not in_tx:
+            conn.rollback()
+        raise
+
+
+def snapshot(conn):
+    inventory = dict(conn.execute("SELECT sku, quantity FROM 
+inventory").fetchall())
+    checkpoints = dict(conn.execute("SELECT partition, offset FROM 
+checkpoints").fetchall())
+    return {
+        "inventory": inventory,
+        "checkpoints": checkpoints
+    }
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 41, $0.00):
+```
+python -m unittest discover -s tests -v
+```
+
+Tool:
+<returncode>
+0
+<output>
+test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.001s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 42, $0.00):
+```
+cat << 'EOF' > tests/test_contract.py
+import sqlite3
+import unittest
+import tempfile
+import os
+from reconcile import initialize, apply_batch, snapshot
+from reconcile.schema import V1_SCHEMA
+
+
+class TestContract(unittest.TestCase):
+
+    def test_reordered_delivery_smoke(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            events = [
+                dict(event_id='new', sku='bolt', partition='east', offset=8,
+                     version=2, kind='add', quantity=3),
+                dict(event_id='old', sku='bolt', partition='east', offset=2,
+                     version=1, kind='set', quantity=10),
+            ]
+            self.assertEqual(apply_batch(conn, events), {'accepted': 2, 
+'duplicates': 0})
+            self.assertEqual(snapshot(conn), {'inventory': {'bolt': 13},
+                                             'checkpoints': {'east': 8}})
+
+    def test_validation_missing_and_invalid_fields(self):
+        valid = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                     version=1, kind='set', quantity=10)
+
+        # Missing fields
+        for field in ('event_id', 'sku', 'partition', 'offset', 'version', 
+'kind', 'quantity'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                del bad[field]
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Empty strings
+        for field in ('event_id', 'sku', 'partition'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                bad[field] = ''
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Booleans
+        for field in ('offset', 'version', 'quantity'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                bad[field] = True
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+                bad[field] = False
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Negative offset / version
+        for field in ('offset', 'version'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                bad[field] = -1
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Integer limits (32-bit signed)
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # offset / version max: 2147483647
+            bad = valid.copy()
+            bad['offset'] = 2147483648
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            bad = valid.copy()
+            bad['version'] = 2147483648
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            # quantity range [-2147483648, 2147483647]
+            bad = valid.copy()
+            bad['quantity'] = 2147483648
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            bad = valid.copy()
+            bad['quantity'] = -2147483649
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            # Valid boundaries
+            ok1 = valid.copy()
+            ok1['offset'] = 2147483647
+            ok1['version'] = 2147483647
+            ok1['quantity'] = 2147483647
+            self.assertEqual(apply_batch(conn, [ok1]), {'accepted': 1, 
+'duplicates': 0})
+
+            ok2 = valid.copy()
+            ok2['event_id'] = 'e2'
+            ok2['offset'] = 0
+            ok2['version'] = 0
+            ok2['quantity'] = -2147483648
+            self.assertEqual(apply_batch(conn, [ok2]), {'accepted': 1, 
+'duplicates': 0})
+
+    def test_delete_kind_and_quantity(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # delete with non-null quantity
+            bad = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                       version=1, kind='delete', quantity=0)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            # delete with None quantity is valid
+            good = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                        version=1, kind='delete', quantity=None)
+            self.assertEqual(apply_batch(conn, [good]), {'accepted': 1, 
+'duplicates': 0})
+            self.assertEqual(snapshot(conn), {'inventory': {}, 'checkpoints': 
+{'p1': 0}})
+
+            # set/add with None quantity is invalid
+            bad_set = dict(event_id='e2', sku='s1', partition='p1', offset=1,
+                           version=2, kind='set', quantity=None)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad_set])
+
+            bad_add = dict(event_id='e3', sku='s1', partition='p1', offset=2,
+                           version=3, kind='add', quantity=None)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad_add])
+
+    def test_input_immutability(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                     version=1, kind='set', quantity=10, extra='foo')
+            e_copy = dict(e)
+            apply_batch(conn, [e])
+            self.assertEqual(e, e_copy)
+
+    def test_generator_input(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            def gen():
+                yield dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                           version=1, kind='set', quantity=10)
+                yield dict(event_id='e2', sku='s1', partition='p1', offset=1,
+                           version=2, kind='add', quantity=5)
+
+            res = apply_batch(conn, gen())
+            self.assertEqual(res, {'accepted': 2, 'duplicates': 0})
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 15})
+
+    def test_generator_exception_propagation_and_atomicity(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            apply_batch(conn, [dict(event_id='init', sku='s1', partition='p1', 
+offset=0,
+                                   version=1, kind='set', quantity=100)])
+
+            class CustomError(Exception):
+                pass
+
+            def failing_gen():
+                yield dict(event_id='e1', sku='s1', partition='p1', offset=1,
+                           version=2, kind='add', quantity=5)
+                raise CustomError("generator failed")
+
+            with self.assertRaises(CustomError):
+                apply_batch(conn, failing_gen())
+
+            # Verify atomicity
+            snap = snapshot(conn)
+            self.assertEqual(snap['inventory'], {'s1': 100})
+            self.assertEqual(snap['checkpoints'], {'p1': 0})
+
+    def test_exact_redelivery_same_batch_and_across_batches(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            e1_dup = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                          version=1, kind='set', quantity=10, extra='ignored')
+
+            # In same batch
+            res = apply_batch(conn, [e1, e1_dup])
+            self.assertEqual(res, {'accepted': 1, 'duplicates': 1})
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+
+            # In later batch
+            res = apply_batch(conn, [e1_dup])
+            self.assertEqual(res, {'accepted': 0, 'duplicates': 1})
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+
+    def test_conflict_same_id_different_content(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            apply_batch(conn, [e1])
+
+            # Different quantity
+            e1_bad = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                          version=1, kind='set', quantity=20)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [e1_bad])
+
+            # Verify atomicity and connection usability
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+            apply_batch(conn, [dict(event_id='e2', sku='s1', partition='p1', 
+offset=1,
+                                   version=2, kind='add', quantity=5)])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 15})
+
+    def test_conflict_same_partition_offset_different_id(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            apply_batch(conn, [e1])
+
+            e2 = dict(event_id='e2', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [e2])
+
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+
+    def test_conflict_within_same_batch(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            e1_bad = dict(event_id='e1', sku='s1', partition='p1', offset=1,
+                          version=1, kind='set', quantity=10)
+
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [e1, e1_bad])
+
+            self.assertEqual(snapshot(conn)['inventory'], {})
+
+    def test_offset_gaps_and_arrival_below_checkpoint(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # First receive offset 10
+            e1 = dict(event_id='e10', sku='s1', partition='p1', offset=10,
+                      version=2, kind='add', quantity=5)
+            apply_batch(conn, [e1])
+            self.assertEqual(snapshot(conn), {
+                'inventory': {'s1': 5},
+                'checkpoints': {'p1': 10}
+            })
+
+            # Later receive offset 2 (below checkpoint 10)
+            e2 = dict(event_id='e2', sku='s1', partition='p1', offset=2,
+                      version=1, kind='set', quantity=100)
+            res = apply_batch(conn, [e2])
+            self.assertEqual(res, {'accepted': 1, 'duplicates': 0})
+            self.assertEqual(snapshot(conn), {
+                'inventory': {'s1': 105},
+                'checkpoints': {'p1': 10}
+            })
+
+    def test_version_tie_broken_by_event_id_alphabetical(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # Two events with version=1, 'b' sets to 50, 'a' sets to 10
+            # Order: 'a' then 'b'. Final stock should be 50!
+            e_b = dict(event_id='b', sku='s1', partition='p1', offset=0,
+                       version=1, kind='set', quantity=50)
+            e_a = dict(event_id='a', sku='s1', partition='p1', offset=1,
+                       version=1, kind='set', quantity=10)
+            apply_batch(conn, [e_b, e_a])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 50})
+
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # Reversing delivery order gives identical result
+            apply_batch(conn, [e_a, e_b])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 50})
+
+    def test_delete_and_resurrection_and_zero_quantity(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # SKU present with quantity 0 must appear
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=0)
+            apply_batch(conn, [e1])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 0})
+
+            # Delete: SKU must not appear
+            e2 = dict(event_id='e2', sku='s1', partition='p1', offset=1,
+                      version=2, kind='delete', quantity=None)
+            apply_batch(conn, [e2])
+            self.assertEqual(snapshot(conn)['inventory'], {})
+
+            # Add after delete makes it present
+            e3 = dict(event_id='e3', sku='s1', partition='p1', offset=2,
+                      version=3, kind='add', quantity=7)
+            apply_batch(conn, [e3])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 7})
+
+            # Set to 0 after delete makes it present with 0
+            e4 = dict(event_id='e4', sku='s1', partition='p1', offset=3,
+                      version=4, kind='delete', quantity=None)
+            e5 = dict(event_id='e5', sku='s1', partition='p1', offset=4,
+                      version=5, kind='set', quantity=0)
+            apply_batch(conn, [e4, e5])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 0})
+
+    def test_signed_quantities_negative_stock(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='add', quantity=-15)
+            apply_batch(conn, [e1])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': -15})
+
+    def test_transaction_handling_caller_in_tx_commit(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            conn.execute("CREATE TABLE caller_work (val TEXT)")
+            conn.execute("INSERT INTO caller_work VALUES ('before')")
+            # Caller starts transaction
+            self.assertTrue(conn.in_transaction)
+
+            apply_batch(conn, [dict(event_id='e1', sku='s1', partition='p1', 
+offset=0,
+                                   version=1, kind='set', quantity=10)])
+            # Should still be in caller transaction
+            self.assertTrue(conn.in_transaction)
+
+            conn.execute("INSERT INTO caller_work VALUES ('after')")
+            conn.commit()
+
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+            self.assertEqual(conn.execute("SELECT val FROM 
+caller_work").fetchall(),
+                             [('before',), ('after',)])
+
+    def test_transaction_handling_caller_in_tx_rollback(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            conn.execute("CREATE TABLE caller_work (val TEXT)")
+            conn.commit()
+
+            conn.execute("INSERT INTO caller_work VALUES ('before')")
+            self.assertTrue(conn.in_transaction)
+
+            apply_batch(conn, [dict(event_id='e1', sku='s1', partition='p1', 
+offset=0,
+                                   version=1, kind='set', quantity=10)])
+            self.assertTrue(conn.in_transaction)
+
+            # Caller rolls back
+            conn.rollback()
+
+            # Batch must be rolled back as well
+            self.assertEqual(snapshot(conn)['inventory'], {})
+            self.assertEqual(conn.execute("SELECT val FROM 
+caller_work").fetchall(), [])
+
+    def test_transaction_handling_caller_no_tx(self):
+        with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
+            db_path = f.name
+        try:
+            conn1 = sqlite3.connect(db_path)
+            initialize(conn1)
+            self.assertFalse(conn1.in_transaction)
+
+            apply_batch(conn1, [dict(event_id='e1', sku='s1', partition='p1', 
+offset=0,
+                                     version=1, kind='set', quantity=10)])
+            self.assertFalse(conn1.in_transaction)
+
+            # Another connection should observe it immediately
+            conn2 = sqlite3.connect(db_path)
+            self.assertEqual(snapshot(conn2)['inventory'], {'s1': 10})
+            conn1.close()
+            conn2.close()
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+
+    def test_initialize_caller_in_tx(self):
+        with sqlite3.connect(':memory:') as conn:
+            conn.execute("CREATE TABLE caller_work (val TEXT)")
+            conn.commit()
+            conn.execute("INSERT INTO caller_work VALUES ('work')")
+            self.assertTrue(conn.in_transaction)
+
+            initialize(conn)
+            self.assertTrue(conn.in_transaction)
+
+            conn.rollback()
+            # caller work must be rolled back
+            self.assertEqual(conn.execute("SELECT val FROM 
+caller_work").fetchall(), [])
+
+    def test_v1_upgrade(self):
+        with sqlite3.connect(':memory:') as conn:
+            # Setup v1 database
+            conn.executescript(V1_SCHEMA)
+            # Insert v1 data: events out of order, corrupted inventory
+            conn.execute("INSERT INTO events VALUES ('e2', 'bolt', 'p1', 8, 2, 
+'add', 3)")
+            conn.execute("INSERT INTO events VALUES ('e1', 'bolt', 'p1', 2, 1, 
+'set', 10)")
+            conn.execute("INSERT INTO events VALUES ('e3', 'nut', 'p2', 0, 1, 
+'set', 20)")
+            conn.execute("INSERT INTO events VALUES ('e4', 'nut', 'p2', 1, 2, 
+'delete', NULL)")
+            conn.execute("INSERT INTO inventory VALUES ('bolt', 999)") # wrong!
+            conn.execute("INSERT INTO inventory VALUES ('nut', 20)")  # wrong, 
+was deleted!
+            conn.execute("INSERT INTO checkpoints VALUES ('p1', 8)")
+            conn.execute("INSERT INTO checkpoints VALUES ('p2', 1)")
+
+            # Upgrade via initialize
+            initialize(conn)
+
+            # Verify inventory is rebuilt correctly
+            snap = snapshot(conn)
+            self.assertEqual(snap['inventory'], {'bolt': 13})
+            self.assertEqual(snap['checkpoints'], {'p1': 8, 'p2': 1})
+
+            # Check that v1 columns are preserved
+            for table in ('events', 'inventory', 'checkpoints'):
+                cols = [r[1] for r in conn.execute(f"PRAGMA 
+table_info({table})").fetchall()]
+                if table == 'events':
+                    self.assertEqual(cols, ['event_id', 'sku', 'partition', 
+'offset', 'version', 'kind', 'quantity'])
+                elif table == 'inventory':
+                    self.assertEqual(cols, ['sku', 'quantity'])
+                elif table == 'checkpoints':
+                    self.assertEqual(cols, ['partition', 'offset'])
+
+            # Future ingestion enforces uniqueness
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [dict(event_id='e2', sku='bolt', 
+partition='p1', offset=8,
+                                        version=2, kind='set', quantity=50)])
+
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [dict(event_id='new_id', sku='bolt', 
+partition='p1', offset=8,
+                                        version=2, kind='add', quantity=3)])
+
+            # Future ingestion works properly
+            apply_batch(conn, [dict(event_id='e5', sku='bolt', partition='p1', 
+offset=9,
+                                    version=3, kind='add', quantity=2)])
+            self.assertEqual(snapshot(conn)['inventory'], {'bolt': 15})
+            self.assertEqual(snapshot(conn)['checkpoints']['p1'], 9)
+
+
+if __name__ == '__main__':
+    unittest.main()
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 43, $0.00):
+```
+python -m unittest discover -s tests -v
+```
+
+Tool:
+<returncode>
+0
+<output>
+test_conflict_same_id_different_content 
+(test_contract.TestContract.test_conflict_same_id_different_content) ... ok
+test_conflict_same_partition_offset_different_id 
+(test_contract.TestContract.test_conflict_same_partition_offset_different_id) 
+... ok
+test_conflict_within_same_batch 
+(test_contract.TestContract.test_conflict_within_same_batch) ... ok
+test_delete_and_resurrection_and_zero_quantity 
+(test_contract.TestContract.test_delete_and_resurrection_and_zero_quantity) ... 
+ok
+test_delete_kind_and_quantity 
+(test_contract.TestContract.test_delete_kind_and_quantity) ... ok
+test_exact_redelivery_same_batch_and_across_batches 
+(test_contract.TestContract.test_exact_redelivery_same_batch_and_across_batches)
+... ok
+test_generator_exception_propagation_and_atomicity 
+(test_contract.TestContract.test_generator_exception_propagation_and_atomicity) 
+... ok
+test_generator_input (test_contract.TestContract.test_generator_input) ... ok
+test_initialize_caller_in_tx 
+(test_contract.TestContract.test_initialize_caller_in_tx) ... ok
+test_input_immutability (test_contract.TestContract.test_input_immutability) ...
+ok
+test_offset_gaps_and_arrival_below_checkpoint 
+(test_contract.TestContract.test_offset_gaps_and_arrival_below_checkpoint) ... 
+ok
+test_reordered_delivery_smoke 
+(test_contract.TestContract.test_reordered_delivery_smoke) ... ok
+test_signed_quantities_negative_stock 
+(test_contract.TestContract.test_signed_quantities_negative_stock) ... ok
+test_transaction_handling_caller_in_tx_commit 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_commit) ... 
+ok
+test_transaction_handling_caller_in_tx_rollback 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_rollback) ...
+ok
+test_transaction_handling_caller_no_tx 
+(test_contract.TestContract.test_transaction_handling_caller_no_tx) ... ok
+test_v1_upgrade (test_contract.TestContract.test_v1_upgrade) ... ok
+test_validation_missing_and_invalid_fields 
+(test_contract.TestContract.test_validation_missing_and_invalid_fields) ... ok
+test_version_tie_broken_by_event_id_alphabetical 
+(test_contract.TestContract.test_version_tie_broken_by_event_id_alphabetical) 
+... ok
+test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.011s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 44, $0.00):
+```
+cat << 'EOF' >> tests/test_contract.py
+
+    def test_reopen_file_backed_database(self):
+        with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
+            db_path = f.name
+        try:
+            conn = sqlite3.connect(db_path)
+            initialize(conn)
+            apply_batch(conn, [
+                dict(event_id='e1', sku='bolt', partition='p1', offset=1, 
+version=1, kind='set', quantity=10),
+                dict(event_id='e2', sku='nut', partition='p2', offset=5, 
+version=1, kind='set', quantity=20),
+            ])
+            conn.close()
+
+            # Reopen in new connection
+            conn2 = sqlite3.connect(db_path)
+            initialize(conn2)
+            snap = snapshot(conn2)
+            self.assertEqual(snap['inventory'], {'bolt': 10, 'nut': 20})
+            self.assertEqual(snap['checkpoints'], {'p1': 1, 'p2': 5})
+            conn2.close()
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+EOF
+python -m unittest discover -s tests -v
+```
+
+Tool:
+<returncode>
+0
+<output>
+test_conflict_same_id_different_content 
+(test_contract.TestContract.test_conflict_same_id_different_content) ... ok
+test_conflict_same_partition_offset_different_id 
+(test_contract.TestContract.test_conflict_same_partition_offset_different_id) 
+... ok
+test_conflict_within_same_batch 
+(test_contract.TestContract.test_conflict_within_same_batch) ... ok
+test_delete_and_resurrection_and_zero_quantity 
+(test_contract.TestContract.test_delete_and_resurrection_and_zero_quantity) ... 
+ok
+test_delete_kind_and_quantity 
+(test_contract.TestContract.test_delete_kind_and_quantity) ... ok
+test_exact_redelivery_same_batch_and_across_batches 
+(test_contract.TestContract.test_exact_redelivery_same_batch_and_across_batches)
+... ok
+test_generator_exception_propagation_and_atomicity 
+(test_contract.TestContract.test_generator_exception_propagation_and_atomicity) 
+... ok
+test_generator_input (test_contract.TestContract.test_generator_input) ... ok
+test_initialize_caller_in_tx 
+(test_contract.TestContract.test_initialize_caller_in_tx) ... ok
+test_input_immutability (test_contract.TestContract.test_input_immutability) ...
+ok
+test_offset_gaps_and_arrival_below_checkpoint 
+(test_contract.TestContract.test_offset_gaps_and_arrival_below_checkpoint) ... 
+ok
+test_reordered_delivery_smoke 
+(test_contract.TestContract.test_reordered_delivery_smoke) ... ok
+test_signed_quantities_negative_stock 
+(test_contract.TestContract.test_signed_quantities_negative_stock) ... ok
+test_transaction_handling_caller_in_tx_commit 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_commit) ... 
+ok
+test_transaction_handling_caller_in_tx_rollback 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_rollback) ...
+ok
+test_transaction_handling_caller_no_tx 
+(test_contract.TestContract.test_transaction_handling_caller_no_tx) ... ok
+test_v1_upgrade (test_contract.TestContract.test_v1_upgrade) ... ok
+test_validation_missing_and_invalid_fields 
+(test_contract.TestContract.test_validation_missing_and_invalid_fields) ... ok
+test_version_tie_broken_by_event_id_alphabetical 
+(test_contract.TestContract.test_version_tie_broken_by_event_id_alphabetical) 
+... ok
+test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.014s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 45, $0.00):
+```
+cat << 'EOF' >> tests/test_contract.py
+    def test_reopen_file_backed_database(self):
+        with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
+            db_path = f.name
+        try:
+            conn = sqlite3.connect(db_path)
+            initialize(conn)
+            apply_batch(conn, [
+                dict(event_id='e1', sku='bolt', partition='p1', offset=1, 
+version=1, kind='set', quantity=10),
+                dict(event_id='e2', sku='nut', partition='p2', offset=5, 
+version=1, kind='set', quantity=20),
+            ])
+            conn.close()
+
+            # Reopen in new connection
+            conn2 = sqlite3.connect(db_path)
+            initialize(conn2)
+            snap = snapshot(conn2)
+            self.assertEqual(snap['inventory'], {'bolt': 10, 'nut': 20})
+            self.assertEqual(snap['checkpoints'], {'p1': 1, 'p2': 5})
+            conn2.close()
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 46, $0.00):
+```
+python -m unittest discover -s tests -v
+```
+
+Tool:
+<returncode>
+0
+<output>
+test_conflict_same_id_different_content 
+(test_contract.TestContract.test_conflict_same_id_different_content) ... ok
+test_conflict_same_partition_offset_different_id 
+(test_contract.TestContract.test_conflict_same_partition_offset_different_id) 
+... ok
+test_conflict_within_same_batch 
+(test_contract.TestContract.test_conflict_within_same_batch) ... ok
+test_delete_and_resurrection_and_zero_quantity 
+(test_contract.TestContract.test_delete_and_resurrection_and_zero_quantity) ... 
+ok
+test_delete_kind_and_quantity 
+(test_contract.TestContract.test_delete_kind_and_quantity) ... ok
+test_exact_redelivery_same_batch_and_across_batches 
+(test_contract.TestContract.test_exact_redelivery_same_batch_and_across_batches)
+... ok
+test_generator_exception_propagation_and_atomicity 
+(test_contract.TestContract.test_generator_exception_propagation_and_atomicity) 
+... ok
+test_generator_input (test_contract.TestContract.test_generator_input) ... ok
+test_initialize_caller_in_tx 
+(test_contract.TestContract.test_initialize_caller_in_tx) ... ok
+test_input_immutability (test_contract.TestContract.test_input_immutability) ...
+ok
+test_offset_gaps_and_arrival_below_checkpoint 
+(test_contract.TestContract.test_offset_gaps_and_arrival_below_checkpoint) ... 
+ok
+test_reordered_delivery_smoke 
+(test_contract.TestContract.test_reordered_delivery_smoke) ... ok
+test_signed_quantities_negative_stock 
+(test_contract.TestContract.test_signed_quantities_negative_stock) ... ok
+test_transaction_handling_caller_in_tx_commit 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_commit) ... 
+ok
+test_transaction_handling_caller_in_tx_rollback 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_rollback) ...
+ok
+test_transaction_handling_caller_no_tx 
+(test_contract.TestContract.test_transaction_handling_caller_no_tx) ... ok
+test_v1_upgrade (test_contract.TestContract.test_v1_upgrade) ... ok
+test_validation_missing_and_invalid_fields 
+(test_contract.TestContract.test_validation_missing_and_invalid_fields) ... ok
+test_version_tie_broken_by_event_id_alphabetical 
+(test_contract.TestContract.test_version_tie_broken_by_event_id_alphabetical) 
+... ok
+test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.015s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 47, $0.00):
+```
+tail -n 25 tests/test_contract.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+    def test_reopen_file_backed_database(self):
+        with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
+            db_path = f.name
+        try:
+            conn = sqlite3.connect(db_path)
+            initialize(conn)
+            apply_batch(conn, [
+                dict(event_id='e1', sku='bolt', partition='p1', offset=1, 
+version=1, kind='set', quantity=10),
+                dict(event_id='e2', sku='nut', partition='p2', offset=5, 
+version=1, kind='set', quantity=20),
+            ])
+            conn.close()
+
+            # Reopen in new connection
+            conn2 = sqlite3.connect(db_path)
+            initialize(conn2)
+            snap = snapshot(conn2)
+            self.assertEqual(snap['inventory'], {'bolt': 10, 'nut': 20})
+            self.assertEqual(snap['checkpoints'], {'p1': 1, 'p2': 5})
+            conn2.close()
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 48, $0.00):
+```
+python3 -m unittest tests/test_contract.py -v
+```
+
+Tool:
+<returncode>
+0
+<output>
+test_conflict_same_id_different_content 
+(tests.test_contract.TestContract.test_conflict_same_id_different_content) ... 
+ok
+test_conflict_same_partition_offset_different_id 
+(tests.test_contract.TestContract.test_conflict_same_partition_offset_different_
+id) ... ok
+test_conflict_within_same_batch 
+(tests.test_contract.TestContract.test_conflict_within_same_batch) ... ok
+test_delete_and_resurrection_and_zero_quantity 
+(tests.test_contract.TestContract.test_delete_and_resurrection_and_zero_quantity
+) ... ok
+test_delete_kind_and_quantity 
+(tests.test_contract.TestContract.test_delete_kind_and_quantity) ... ok
+test_exact_redelivery_same_batch_and_across_batches 
+(tests.test_contract.TestContract.test_exact_redelivery_same_batch_and_across_ba
+tches) ... ok
+test_generator_exception_propagation_and_atomicity 
+(tests.test_contract.TestContract.test_generator_exception_propagation_and_atomi
+city) ... ok
+test_generator_input (tests.test_contract.TestContract.test_generator_input) ...
+ok
+test_initialize_caller_in_tx 
+(tests.test_contract.TestContract.test_initialize_caller_in_tx) ... ok
+test_input_immutability 
+(tests.test_contract.TestContract.test_input_immutability) ... ok
+test_offset_gaps_and_arrival_below_checkpoint 
+(tests.test_contract.TestContract.test_offset_gaps_and_arrival_below_checkpoint)
+... ok
+test_reordered_delivery_smoke 
+(tests.test_contract.TestContract.test_reordered_delivery_smoke) ... ok
+test_signed_quantities_negative_stock 
+(tests.test_contract.TestContract.test_signed_quantities_negative_stock) ... ok
+test_transaction_handling_caller_in_tx_commit 
+(tests.test_contract.TestContract.test_transaction_handling_caller_in_tx_commit)
+... ok
+test_transaction_handling_caller_in_tx_rollback 
+(tests.test_contract.TestContract.test_transaction_handling_caller_in_tx_rollbac
+k) ... ok
+test_transaction_handling_caller_no_tx 
+(tests.test_contract.TestContract.test_transaction_handling_caller_no_tx) ... ok
+test_v1_upgrade (tests.test_contract.TestContract.test_v1_upgrade) ... ok
+test_validation_missing_and_invalid_fields 
+(tests.test_contract.TestContract.test_validation_missing_and_invalid_fields) 
+... ok
+test_version_tie_broken_by_event_id_alphabetical 
+(tests.test_contract.TestContract.test_version_tie_broken_by_event_id_alphabetic
+al) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 0.021s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 49, $0.00):
+```
+python3 -c "
+with open('tests/test_contract.py') as f:
+    code = f.read()
+import ast
+module = ast.parse(code)
+for node in module.body:
+    if isinstance(node, ast.ClassDef):
+        print(node.name, [m.name for m in node.body if isinstance(m, 
+ast.FunctionDef)])
+"
+```
+
+Tool:
+<returncode>
+0
+<output>
+TestContract ['test_reordered_delivery_smoke', 
+'test_validation_missing_and_invalid_fields', 'test_delete_kind_and_quantity', 
+'test_input_immutability', 'test_generator_input', 
+'test_generator_exception_propagation_and_atomicity', 
+'test_exact_redelivery_same_batch_and_across_batches', 
+'test_conflict_same_id_different_content', 
+'test_conflict_same_partition_offset_different_id', 
+'test_conflict_within_same_batch', 
+'test_offset_gaps_and_arrival_below_checkpoint', 
+'test_version_tie_broken_by_event_id_alphabetical', 
+'test_delete_and_resurrection_and_zero_quantity', 
+'test_signed_quantities_negative_stock', 
+'test_transaction_handling_caller_in_tx_commit', 
+'test_transaction_handling_caller_in_tx_rollback', 
+'test_transaction_handling_caller_no_tx', 'test_initialize_caller_in_tx', 
+'test_v1_upgrade']
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 50, $0.00):
+```
+nl -ba tests/test_contract.py | tail -n 35
+```
+
+Tool:
+<returncode>
+0
+<output>
+   452              ])
+   453              conn.close()
+   454  
+   455              # Reopen in new connection
+   456              conn2 = sqlite3.connect(db_path)
+   457              initialize(conn2)
+   458              snap = snapshot(conn2)
+   459              self.assertEqual(snap['inventory'], {'bolt': 10, 'nut': 20})
+   460              self.assertEqual(snap['checkpoints'], {'p1': 1, 'p2': 5})
+   461              conn2.close()
+   462          finally:
+   463              if os.path.exists(db_path):
+   464                  os.remove(db_path)
+   465      def test_reopen_file_backed_database(self):
+   466          with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as 
+f:
+   467              db_path = f.name
+   468          try:
+   469              conn = sqlite3.connect(db_path)
+   470              initialize(conn)
+   471              apply_batch(conn, [
+   472                  dict(event_id='e1', sku='bolt', partition='p1', 
+offset=1, version=1, kind='set', quantity=10),
+   473                  dict(event_id='e2', sku='nut', partition='p2', offset=5,
+version=1, kind='set', quantity=20),
+   474              ])
+   475              conn.close()
+   476  
+   477              # Reopen in new connection
+   478              conn2 = sqlite3.connect(db_path)
+   479              initialize(conn2)
+   480              snap = snapshot(conn2)
+   481              self.assertEqual(snap['inventory'], {'bolt': 10, 'nut': 20})
+   482              self.assertEqual(snap['checkpoints'], {'p1': 1, 'p2': 5})
+   483              conn2.close()
+   484          finally:
+   485              if os.path.exists(db_path):
+   486                  os.remove(db_path)
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 51, $0.00):
+```
+sed -i '296,$d' tests/test_contract.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 52, $0.00):
+```
+cat << 'EOF' >> tests/test_contract.py
+    def test_reopen_file_backed_database(self):
+        with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
+            db_path = f.name
+        try:
+            conn = sqlite3.connect(db_path)
+            initialize(conn)
+            apply_batch(conn, [
+                dict(event_id='e1', sku='bolt', partition='p1', offset=1, 
+version=1, kind='set', quantity=10),
+                dict(event_id='e2', sku='nut', partition='p2', offset=5, 
+version=1, kind='set', quantity=20),
+            ])
+            conn.close()
+
+            # Reopen in new connection
+            conn2 = sqlite3.connect(db_path)
+            initialize(conn2)
+            snap = snapshot(conn2)
+            self.assertEqual(snap['inventory'], {'bolt': 10, 'nut': 20})
+            self.assertEqual(snap['checkpoints'], {'p1': 1, 'p2': 5})
+            conn2.close()
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+
+
+if __name__ == '__main__':
+    unittest.main()
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 53, $0.00):
+```
+python -m unittest discover -s tests -v
+```
+
+Tool:
+<returncode>
+0
+<output>
+test_conflict_same_id_different_content 
+(test_contract.TestContract.test_conflict_same_id_different_content) ... ok
+test_conflict_same_partition_offset_different_id 
+(test_contract.TestContract.test_conflict_same_partition_offset_different_id) 
+... ok
+test_conflict_within_same_batch 
+(test_contract.TestContract.test_conflict_within_same_batch) ... ok
+test_delete_and_resurrection_and_zero_quantity 
+(test_contract.TestContract.test_delete_and_resurrection_and_zero_quantity) ... 
+ok
+test_delete_kind_and_quantity 
+(test_contract.TestContract.test_delete_kind_and_quantity) ... ok
+test_exact_redelivery_same_batch_and_across_batches 
+(test_contract.TestContract.test_exact_redelivery_same_batch_and_across_batches)
+... ok
+test_generator_exception_propagation_and_atomicity 
+(test_contract.TestContract.test_generator_exception_propagation_and_atomicity) 
+... ok
+test_generator_input (test_contract.TestContract.test_generator_input) ... ok
+test_input_immutability (test_contract.TestContract.test_input_immutability) ...
+ok
+test_offset_gaps_and_arrival_below_checkpoint 
+(test_contract.TestContract.test_offset_gaps_and_arrival_below_checkpoint) ... 
+ok
+test_reopen_file_backed_database 
+(test_contract.TestContract.test_reopen_file_backed_database) ... ok
+test_reordered_delivery_smoke 
+(test_contract.TestContract.test_reordered_delivery_smoke) ... ok
+test_validation_missing_and_invalid_fields 
+(test_contract.TestContract.test_validation_missing_and_invalid_fields) ... ok
+test_version_tie_broken_by_event_id_alphabetical 
+(test_contract.TestContract.test_version_tie_broken_by_event_id_alphabetical) 
+... ok
+test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.014s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 54, $0.00):
+```
+nl -ba tests/test_contract.py | tail -n 40
+```
+
+Tool:
+<returncode>
+0
+<output>
+   282              initialize(conn)
+   283              # SKU present with quantity 0 must appear
+   284              e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+   285                        version=1, kind='set', quantity=0)
+   286              apply_batch(conn, [e1])
+   287              self.assertEqual(snapshot(conn)['inventory'], {'s1': 0})
+   288  
+   289              # Delete: SKU must not appear
+   290              e2 = dict(event_id='e2', sku='s1', partition='p1', offset=1,
+   291                        version=2, kind='delete', quantity=None)
+   292              apply_batch(conn, [e2])
+   293              self.assertEqual(snapshot(conn)['inventory'], {})
+   294  
+   295              # Add after delete makes it present
+   296      def test_reopen_file_backed_database(self):
+   297          with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as 
+f:
+   298              db_path = f.name
+   299          try:
+   300              conn = sqlite3.connect(db_path)
+   301              initialize(conn)
+   302              apply_batch(conn, [
+   303                  dict(event_id='e1', sku='bolt', partition='p1', 
+offset=1, version=1, kind='set', quantity=10),
+   304                  dict(event_id='e2', sku='nut', partition='p2', offset=5,
+version=1, kind='set', quantity=20),
+   305              ])
+   306              conn.close()
+   307  
+   308              # Reopen in new connection
+   309              conn2 = sqlite3.connect(db_path)
+   310              initialize(conn2)
+   311              snap = snapshot(conn2)
+   312              self.assertEqual(snap['inventory'], {'bolt': 10, 'nut': 20})
+   313              self.assertEqual(snap['checkpoints'], {'p1': 1, 'p2': 5})
+   314              conn2.close()
+   315          finally:
+   316              if os.path.exists(db_path):
+   317                  os.remove(db_path)
+   318  
+   319  
+   320  if __name__ == '__main__':
+   321      unittest.main()
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 55, $0.00):
+```
+cat << 'EOF' > tests/test_contract.py
+import sqlite3
+import unittest
+import tempfile
+import os
+from reconcile import initialize, apply_batch, snapshot
+from reconcile.schema import V1_SCHEMA
+
+
+class TestContract(unittest.TestCase):
+
+    def test_reordered_delivery_smoke(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            events = [
+                dict(event_id='new', sku='bolt', partition='east', offset=8,
+                     version=2, kind='add', quantity=3),
+                dict(event_id='old', sku='bolt', partition='east', offset=2,
+                     version=1, kind='set', quantity=10),
+            ]
+            self.assertEqual(apply_batch(conn, events), {'accepted': 2, 
+'duplicates': 0})
+            self.assertEqual(snapshot(conn), {'inventory': {'bolt': 13},
+                                             'checkpoints': {'east': 8}})
+
+    def test_validation_missing_and_invalid_fields(self):
+        valid = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                     version=1, kind='set', quantity=10)
+
+        # Missing fields
+        for field in ('event_id', 'sku', 'partition', 'offset', 'version', 
+'kind', 'quantity'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                del bad[field]
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Empty strings
+        for field in ('event_id', 'sku', 'partition'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                bad[field] = ''
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Non-string types
+        for field in ('event_id', 'sku', 'partition'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                bad[field] = 123
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Booleans
+        for field in ('offset', 'version', 'quantity'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                bad[field] = True
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+                bad[field] = False
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Negative offset / version
+        for field in ('offset', 'version'):
+            with sqlite3.connect(':memory:') as conn:
+                initialize(conn)
+                bad = valid.copy()
+                bad[field] = -1
+                with self.assertRaises(ValueError):
+                    apply_batch(conn, [bad])
+
+        # Integer limits (32-bit signed)
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # offset / version max: 2147483647
+            bad = valid.copy()
+            bad['offset'] = 2147483648
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            bad = valid.copy()
+            bad['version'] = 2147483648
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            # quantity range [-2147483648, 2147483647]
+            bad = valid.copy()
+            bad['quantity'] = 2147483648
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            bad = valid.copy()
+            bad['quantity'] = -2147483649
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            # Valid boundaries
+            ok1 = valid.copy()
+            ok1['offset'] = 2147483647
+            ok1['version'] = 2147483647
+            ok1['quantity'] = 2147483647
+            self.assertEqual(apply_batch(conn, [ok1]), {'accepted': 1, 
+'duplicates': 0})
+
+            ok2 = valid.copy()
+            ok2['event_id'] = 'e2'
+            ok2['offset'] = 0
+            ok2['version'] = 0
+            ok2['quantity'] = -2147483648
+            self.assertEqual(apply_batch(conn, [ok2]), {'accepted': 1, 
+'duplicates': 0})
+
+    def test_delete_kind_and_quantity(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # delete with non-null quantity
+            bad = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                       version=1, kind='delete', quantity=0)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad])
+
+            # delete with None quantity is valid
+            good = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                        version=1, kind='delete', quantity=None)
+            self.assertEqual(apply_batch(conn, [good]), {'accepted': 1, 
+'duplicates': 0})
+            self.assertEqual(snapshot(conn), {'inventory': {}, 'checkpoints': 
+{'p1': 0}})
+
+            # set/add with None quantity is invalid
+            bad_set = dict(event_id='e2', sku='s1', partition='p1', offset=1,
+                           version=2, kind='set', quantity=None)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad_set])
+
+            bad_add = dict(event_id='e3', sku='s1', partition='p1', offset=2,
+                           version=3, kind='add', quantity=None)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [bad_add])
+
+    def test_input_immutability(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                     version=1, kind='set', quantity=10, extra='foo')
+            e_copy = dict(e)
+            apply_batch(conn, [e])
+            self.assertEqual(e, e_copy)
+
+    def test_generator_input(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            def gen():
+                yield dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                           version=1, kind='set', quantity=10)
+                yield dict(event_id='e2', sku='s1', partition='p1', offset=1,
+                           version=2, kind='add', quantity=5)
+
+            res = apply_batch(conn, gen())
+            self.assertEqual(res, {'accepted': 2, 'duplicates': 0})
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 15})
+
+    def test_generator_exception_propagation_and_atomicity(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            apply_batch(conn, [dict(event_id='init', sku='s1', partition='p1', 
+offset=0,
+                                   version=1, kind='set', quantity=100)])
+
+            class CustomError(Exception):
+                pass
+
+            def failing_gen():
+                yield dict(event_id='e1', sku='s1', partition='p1', offset=1,
+                           version=2, kind='add', quantity=5)
+                raise CustomError("generator failed")
+
+            with self.assertRaises(CustomError):
+                apply_batch(conn, failing_gen())
+
+            # Verify atomicity
+            snap = snapshot(conn)
+            self.assertEqual(snap['inventory'], {'s1': 100})
+            self.assertEqual(snap['checkpoints'], {'p1': 0})
+
+    def test_exact_redelivery_same_batch_and_across_batches(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            e1_dup = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                          version=1, kind='set', quantity=10, extra='ignored')
+
+            # In same batch
+            res = apply_batch(conn, [e1, e1_dup])
+            self.assertEqual(res, {'accepted': 1, 'duplicates': 1})
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+
+            # In later batch
+            res = apply_batch(conn, [e1_dup])
+            self.assertEqual(res, {'accepted': 0, 'duplicates': 1})
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+
+    def test_conflict_same_id_different_content(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            apply_batch(conn, [e1])
+
+            # Different quantity
+            e1_bad = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                          version=1, kind='set', quantity=20)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [e1_bad])
+
+            # Verify atomicity and connection usability
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+            apply_batch(conn, [dict(event_id='e2', sku='s1', partition='p1', 
+offset=1,
+                                   version=2, kind='add', quantity=5)])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 15})
+
+    def test_conflict_same_partition_offset_different_id(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            apply_batch(conn, [e1])
+
+            e2 = dict(event_id='e2', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [e2])
+
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+
+    def test_conflict_within_same_batch(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=10)
+            e1_bad = dict(event_id='e1', sku='s1', partition='p1', offset=1,
+                          version=1, kind='set', quantity=10)
+
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [e1, e1_bad])
+
+            self.assertEqual(snapshot(conn)['inventory'], {})
+
+    def test_offset_gaps_and_arrival_below_checkpoint(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # First receive offset 10
+            e1 = dict(event_id='e10', sku='s1', partition='p1', offset=10,
+                      version=2, kind='add', quantity=5)
+            apply_batch(conn, [e1])
+            self.assertEqual(snapshot(conn), {
+                'inventory': {'s1': 5},
+                'checkpoints': {'p1': 10}
+            })
+
+            # Later receive offset 2 (below checkpoint 10)
+            e2 = dict(event_id='e2', sku='s1', partition='p1', offset=2,
+                      version=1, kind='set', quantity=100)
+            res = apply_batch(conn, [e2])
+            self.assertEqual(res, {'accepted': 1, 'duplicates': 0})
+            self.assertEqual(snapshot(conn), {
+                'inventory': {'s1': 105},
+                'checkpoints': {'p1': 10}
+            })
+
+    def test_version_tie_broken_by_event_id_alphabetical(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # Two events with version=1, 'b' sets to 50, 'a' sets to 10
+            # Order: 'a' then 'b'. Final stock should be 50!
+            e_b = dict(event_id='b', sku='s1', partition='p1', offset=0,
+                       version=1, kind='set', quantity=50)
+            e_a = dict(event_id='a', sku='s1', partition='p1', offset=1,
+                       version=1, kind='set', quantity=10)
+            apply_batch(conn, [e_b, e_a])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 50})
+
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # Reversing delivery order gives identical result
+            apply_batch(conn, [e_a, e_b])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 50})
+
+    def test_delete_and_resurrection_and_zero_quantity(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            # SKU present with quantity 0 must appear
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='set', quantity=0)
+            apply_batch(conn, [e1])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 0})
+
+            # Delete: SKU must not appear
+            e2 = dict(event_id='e2', sku='s1', partition='p1', offset=1,
+                      version=2, kind='delete', quantity=None)
+            apply_batch(conn, [e2])
+            self.assertEqual(snapshot(conn)['inventory'], {})
+
+            # Add after delete makes it present
+            e3 = dict(event_id='e3', sku='s1', partition='p1', offset=2,
+                      version=3, kind='add', quantity=7)
+            apply_batch(conn, [e3])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 7})
+
+            # Set to 0 after delete makes it present with 0
+            e4 = dict(event_id='e4', sku='s1', partition='p1', offset=3,
+                      version=4, kind='delete', quantity=None)
+            e5 = dict(event_id='e5', sku='s1', partition='p1', offset=4,
+                      version=5, kind='set', quantity=0)
+            apply_batch(conn, [e4, e5])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 0})
+
+    def test_signed_quantities_negative_stock(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            e1 = dict(event_id='e1', sku='s1', partition='p1', offset=0,
+                      version=1, kind='add', quantity=-15)
+            apply_batch(conn, [e1])
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': -15})
+
+    def test_transaction_handling_caller_in_tx_commit(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            conn.execute("CREATE TABLE caller_work (val TEXT)")
+            conn.execute("INSERT INTO caller_work VALUES ('before')")
+            # Caller starts transaction
+            self.assertTrue(conn.in_transaction)
+
+            apply_batch(conn, [dict(event_id='e1', sku='s1', partition='p1', 
+offset=0,
+                                   version=1, kind='set', quantity=10)])
+            # Should still be in caller transaction
+            self.assertTrue(conn.in_transaction)
+
+            conn.execute("INSERT INTO caller_work VALUES ('after')")
+            conn.commit()
+
+            self.assertEqual(snapshot(conn)['inventory'], {'s1': 10})
+            self.assertEqual(conn.execute("SELECT val FROM 
+caller_work").fetchall(),
+                             [('before',), ('after',)])
+
+    def test_transaction_handling_caller_in_tx_rollback(self):
+        with sqlite3.connect(':memory:') as conn:
+            initialize(conn)
+            conn.execute("CREATE TABLE caller_work (val TEXT)")
+            conn.commit()
+
+            conn.execute("INSERT INTO caller_work VALUES ('before')")
+            self.assertTrue(conn.in_transaction)
+
+            apply_batch(conn, [dict(event_id='e1', sku='s1', partition='p1', 
+offset=0,
+                                   version=1, kind='set', quantity=10)])
+            self.assertTrue(conn.in_transaction)
+
+            # Caller rolls back
+            conn.rollback()
+
+            # Batch must be rolled back as well
+            self.assertEqual(snapshot(conn)['inventory'], {})
+            self.assertEqual(conn.execute("SELECT val FROM 
+caller_work").fetchall(), [])
+
+    def test_transaction_handling_caller_no_tx(self):
+        with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
+            db_path = f.name
+        try:
+            conn1 = sqlite3.connect(db_path)
+            initialize(conn1)
+            self.assertFalse(conn1.in_transaction)
+
+            apply_batch(conn1, [dict(event_id='e1', sku='s1', partition='p1', 
+offset=0,
+                                     version=1, kind='set', quantity=10)])
+            self.assertFalse(conn1.in_transaction)
+
+            # Another connection should observe it immediately
+            conn2 = sqlite3.connect(db_path)
+            self.assertEqual(snapshot(conn2)['inventory'], {'s1': 10})
+            conn1.close()
+            conn2.close()
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+
+    def test_initialize_caller_in_tx(self):
+        with sqlite3.connect(':memory:') as conn:
+            conn.execute("CREATE TABLE caller_work (val TEXT)")
+            conn.commit()
+            conn.execute("INSERT INTO caller_work VALUES ('work')")
+            self.assertTrue(conn.in_transaction)
+
+            initialize(conn)
+            self.assertTrue(conn.in_transaction)
+
+            conn.rollback()
+            # caller work must be rolled back
+            self.assertEqual(conn.execute("SELECT val FROM 
+caller_work").fetchall(), [])
+
+    def test_v1_upgrade(self):
+        with sqlite3.connect(':memory:') as conn:
+            # Setup v1 database
+            conn.executescript(V1_SCHEMA)
+            # Insert v1 data: events out of order, corrupted inventory
+            conn.execute("INSERT INTO events VALUES ('e2', 'bolt', 'p1', 8, 2, 
+'add', 3)")
+            conn.execute("INSERT INTO events VALUES ('e1', 'bolt', 'p1', 2, 1, 
+'set', 10)")
+            conn.execute("INSERT INTO events VALUES ('e3', 'nut', 'p2', 0, 1, 
+'set', 20)")
+            conn.execute("INSERT INTO events VALUES ('e4', 'nut', 'p2', 1, 2, 
+'delete', NULL)")
+            conn.execute("INSERT INTO inventory VALUES ('bolt', 999)") # wrong!
+            conn.execute("INSERT INTO inventory VALUES ('nut', 20)")  # wrong, 
+was deleted!
+            conn.execute("INSERT INTO checkpoints VALUES ('p1', 8)")
+            conn.execute("INSERT INTO checkpoints VALUES ('p2', 1)")
+
+            # Upgrade via initialize
+            initialize(conn)
+
+            # Verify inventory is rebuilt correctly
+            snap = snapshot(conn)
+            self.assertEqual(snap['inventory'], {'bolt': 13})
+            self.assertEqual(snap['checkpoints'], {'p1': 8, 'p2': 1})
+
+            # Check that v1 columns are preserved
+            for table in ('events', 'inventory', 'checkpoints'):
+                cols = [r[1] for r in conn.execute(f"PRAGMA 
+table_info({table})").fetchall()]
+                if table == 'events':
+                    self.assertEqual(cols, ['event_id', 'sku', 'partition', 
+'offset', 'version', 'kind', 'quantity'])
+                elif table == 'inventory':
+                    self.assertEqual(cols, ['sku', 'quantity'])
+                elif table == 'checkpoints':
+                    self.assertEqual(cols, ['partition', 'offset'])
+
+            # Future ingestion enforces uniqueness
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [dict(event_id='e2', sku='bolt', 
+partition='p1', offset=8,
+                                        version=2, kind='set', quantity=50)])
+
+            with self.assertRaises(ValueError):
+                apply_batch(conn, [dict(event_id='new_id', sku='bolt', 
+partition='p1', offset=8,
+                                        version=2, kind='add', quantity=3)])
+
+            # Future ingestion works properly
+            apply_batch(conn, [dict(event_id='e5', sku='bolt', partition='p1', 
+offset=9,
+                                    version=3, kind='add', quantity=2)])
+            self.assertEqual(snapshot(conn)['inventory'], {'bolt': 15})
+            self.assertEqual(snapshot(conn)['checkpoints']['p1'], 9)
+
+    def test_reopen_file_backed_database(self):
+        with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
+            db_path = f.name
+        try:
+            conn = sqlite3.connect(db_path)
+            initialize(conn)
+            apply_batch(conn, [
+                dict(event_id='e1', sku='bolt', partition='p1', offset=1, 
+version=1, kind='set', quantity=10),
+                dict(event_id='e2', sku='nut', partition='p2', offset=5, 
+version=1, kind='set', quantity=20),
+            ])
+            conn.close()
+
+            # Reopen in new connection
+            conn2 = sqlite3.connect(db_path)
+            initialize(conn2)
+            snap = snapshot(conn2)
+            self.assertEqual(snap['inventory'], {'bolt': 10, 'nut': 20})
+            self.assertEqual(snap['checkpoints'], {'p1': 1, 'p2': 5})
+            conn2.close()
+        finally:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+
+
+if __name__ == '__main__':
+    unittest.main()
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 56, $0.00):
+```
+python -m unittest discover -s tests -v
+```
+
+Tool:
+<returncode>
+0
+<output>
+test_conflict_same_id_different_content 
+(test_contract.TestContract.test_conflict_same_id_different_content) ... ok
+test_conflict_same_partition_offset_different_id 
+(test_contract.TestContract.test_conflict_same_partition_offset_different_id) 
+... ok
+test_conflict_within_same_batch 
+(test_contract.TestContract.test_conflict_within_same_batch) ... ok
+test_delete_and_resurrection_and_zero_quantity 
+(test_contract.TestContract.test_delete_and_resurrection_and_zero_quantity) ... 
+ok
+test_delete_kind_and_quantity 
+(test_contract.TestContract.test_delete_kind_and_quantity) ... ok
+test_exact_redelivery_same_batch_and_across_batches 
+(test_contract.TestContract.test_exact_redelivery_same_batch_and_across_batches)
+... ok
+test_generator_exception_propagation_and_atomicity 
+(test_contract.TestContract.test_generator_exception_propagation_and_atomicity) 
+... ok
+test_generator_input (test_contract.TestContract.test_generator_input) ... ok
+test_initialize_caller_in_tx 
+(test_contract.TestContract.test_initialize_caller_in_tx) ... ok
+test_input_immutability (test_contract.TestContract.test_input_immutability) ...
+ok
+test_offset_gaps_and_arrival_below_checkpoint 
+(test_contract.TestContract.test_offset_gaps_and_arrival_below_checkpoint) ... 
+ok
+test_reopen_file_backed_database 
+(test_contract.TestContract.test_reopen_file_backed_database) ... ok
+test_reordered_delivery_smoke 
+(test_contract.TestContract.test_reordered_delivery_smoke) ... ok
+test_signed_quantities_negative_stock 
+(test_contract.TestContract.test_signed_quantities_negative_stock) ... ok
+test_transaction_handling_caller_in_tx_commit 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_commit) ... 
+ok
+test_transaction_handling_caller_in_tx_rollback 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_rollback) ...
+ok
+test_transaction_handling_caller_no_tx 
+(test_contract.TestContract.test_transaction_handling_caller_no_tx) ... ok
+test_v1_upgrade (test_contract.TestContract.test_v1_upgrade) ... ok
+test_validation_missing_and_invalid_fields 
+(test_contract.TestContract.test_validation_missing_and_invalid_fields) ... ok
+test_version_tie_broken_by_event_id_alphabetical 
+(test_contract.TestContract.test_version_tie_broken_by_event_id_alphabetical) 
+... ok
+test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.028s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 57, $0.00):
+```
+git status
+```
+
+Tool:
+<returncode>
+128
+<output>
+fatal: not a git repository (or any of the parent directories): .git
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 58, $0.00):
+```
+ls -la /app /app/reconcile /app/tests /app/docs
+```
+
+Tool:
+<returncode>
+0
+<output>
+/app:
+total 28
+drwxr-xr-x 1 root root 4096 Nov 24 07:26 .
+drwxr-xr-x 1 root root 4096 Nov 24 07:21 ..
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 docs
+drwxr-xr-x 1 root root 4096 Nov 24 07:23 reconcile
+drwxr-xr-x 1 root root 4096 Nov 24 07:28 tests
+
+/app/docs:
+total 16
+drwxr-xr-x 2 root root 4096 Nov 24 06:50 .
+drwxr-xr-x 1 root root 4096 Nov 24 07:26 ..
+-rw-r--r-- 1 root root 3526 Nov 24 06:50 contract.md
+
+/app/reconcile:
+total 36
+drwxr-xr-x 1 root root 4096 Nov 24 07:23 .
+drwxr-xr-x 1 root root 4096 Nov 24 07:26 ..
+-rw-r--r-- 1 root root  107 Nov 24 06:50 __init__.py
+drwxr-xr-x 2 root root 4096 Nov 24 07:27 __pycache__
+-rw-r--r-- 1 root root 7682 Nov 24 07:26 engine.py
+-rw-r--r-- 1 root root  412 Nov 24 07:26 schema.py
+
+/app/tests:
+total 44
+drwxr-xr-x 1 root root  4096 Nov 24 07:28 .
+drwxr-xr-x 1 root root  4096 Nov 24 07:26 ..
+drwxr-xr-x 2 root root  4096 Nov 24 07:28 __pycache__
+-rw-r--r-- 1 root root 20769 Nov 24 07:28 test_contract.py
+-rw-r--r-- 1 root root   782 Nov 24 06:50 test_smoke.py
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 59, $0.00):
+```
+cat /app/reconcile/__init__.py /app/reconcile/schema.py /app/reconcile/engine.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+from .engine import initialize, apply_batch, snapshot
+
+__all__ = ['initialize', 'apply_batch', 'snapshot']
+V1_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT NULL,
+    offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL,
+    quantity INTEGER
+);
+CREATE TABLE IF NOT EXISTS inventory (sku TEXT PRIMARY KEY, quantity INTEGER NOT
+NULL);
+CREATE TABLE IF NOT EXISTS checkpoints (partition TEXT PRIMARY KEY, offset 
+INTEGER NOT NULL);
+'''
+import sqlite3
+
+_savepoint_counter = 0
+
+
+def _get_savepoint_name():
+    global _savepoint_counter
+    _savepoint_counter += 1
+    return f"sp_reconcile_{_savepoint_counter}"
+
+
+def _validate_event(event):
+    if not isinstance(event, dict):
+        raise ValueError("Event must be a dict")
+
+    for f in ('event_id', 'sku', 'partition', 'offset', 'version', 'kind', 
+'quantity'):
+        if f not in event:
+            raise ValueError(f"Missing required field: {f}")
+
+    event_id = event['event_id']
+    if not isinstance(event_id, str) or len(event_id) == 0:
+        raise ValueError("event_id must be a nonempty string")
+
+    sku = event['sku']
+    if not isinstance(sku, str) or len(sku) == 0:
+        raise ValueError("sku must be a nonempty string")
+
+    partition = event['partition']
+    if not isinstance(partition, str) or len(partition) == 0:
+        raise ValueError("partition must be a nonempty string")
+
+    offset = event['offset']
+    if type(offset) is not int or offset < 0 or offset > 2147483647:
+        raise ValueError("offset must be a nonnegative 32-bit signed integer")
+
+    version = event['version']
+    if type(version) is not int or version < 0 or version > 2147483647:
+        raise ValueError("version must be a nonnegative 32-bit signed integer")
+
+    kind = event['kind']
+    if kind not in ('set', 'add', 'delete'):
+        raise ValueError("kind must be 'set', 'add', or 'delete'")
+
+    quantity = event['quantity']
+    if kind == 'delete':
+        if quantity is not None:
+            raise ValueError("quantity must be None for delete")
+    else:
+        if type(quantity) is not int or quantity < -2147483648 or quantity > 
+2147483647:
+            raise ValueError("quantity must be a 32-bit signed integer for 
+set/add")
+
+    return (event_id, sku, partition, offset, version, kind, quantity)
+
+
+def _rebuild_sku(conn, sku):
+    rows = conn.execute(
+        "SELECT kind, quantity FROM events WHERE sku=? ORDER BY version ASC, 
+event_id ASC",
+        (sku,)
+    ).fetchall()
+    present = False
+    qty = 0
+    for kind, q in rows:
+        if kind == 'set':
+            present = True
+            qty = q
+        elif kind == 'add':
+            present = True
+            qty += q
+        elif kind == 'delete':
+            present = False
+            qty = 0
+
+    if present:
+        conn.execute("INSERT OR REPLACE INTO inventory (sku, quantity) VALUES 
+(?, ?)", (sku, qty))
+    else:
+        conn.execute("DELETE FROM inventory WHERE sku=?", (sku,))
+
+
+def initialize(conn):
+    sp = _get_savepoint_name()
+    in_tx = conn.in_transaction
+    conn.execute(f"SAVEPOINT {sp}")
+    try:
+        tables = set(r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall())
+
+        is_v1 = False
+        if '_schema_version' not in tables and {'events', 'inventory', 
+'checkpoints'}.issubset(tables):
+            is_v1 = True
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS events (
+            event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT 
+NULL,
+            offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT 
+NULL,
+            quantity INTEGER
+        )""")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS 
+idx_events_partition_offset ON events (partition, offset)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_sku_version ON 
+events (sku, version, event_id)")
+        conn.execute("CREATE TABLE IF NOT EXISTS inventory (sku TEXT PRIMARY 
+KEY, quantity INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS checkpoints (partition TEXT 
+PRIMARY KEY, offset INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS _schema_version (version 
+INTEGER PRIMARY KEY)")
+
+        if is_v1:
+            skus = [r[0] for r in conn.execute("SELECT DISTINCT sku FROM 
+events").fetchall()]
+            conn.execute("DELETE FROM inventory")
+            for sku in skus:
+                _rebuild_sku(conn, sku)
+
+        conn.execute("INSERT OR REPLACE INTO _schema_version (version) VALUES 
+(2)")
+
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        if not in_tx:
+            conn.commit()
+    except Exception:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        if not in_tx:
+            conn.rollback()
+        raise
+
+
+def apply_batch(conn, events):
+    sp = _get_savepoint_name()
+    in_tx = conn.in_transaction
+    conn.execute(f"SAVEPOINT {sp}")
+
+    try:
+        accepted = 0
+        duplicates = 0
+        skus_to_rebuild = set()
+        partitions_to_update = {}
+
+        for raw_event in events:
+            event_tuple = _validate_event(raw_event)
+            event_id, sku, partition, offset, version, kind, quantity = 
+event_tuple
+
+            # Check if event_id already exists
+            row_id = conn.execute(
+                "SELECT event_id, sku, partition, offset, version, kind, 
+quantity FROM events WHERE event_id=?",
+                (event_id,)
+            ).fetchone()
+
+            # Check if (partition, offset) already exists
+            row_po = conn.execute(
+                "SELECT event_id, sku, partition, offset, version, kind, 
+quantity FROM events WHERE partition=? AND offset=?",
+                (partition, offset)
+            ).fetchone()
+
+            if row_id is not None:
+                if row_id != event_tuple:
+                    raise ValueError(f"Conflicting event content for event_id 
+{event_id}")
+                if row_po is not None and row_po != event_tuple:
+                    raise ValueError(f"Conflicting event content for partition 
+{partition}, offset {offset}")
+                duplicates += 1
+                continue
+
+            if row_po is not None:
+                raise ValueError(f"Conflicting event_id for partition 
+{partition}, offset {offset}")
+
+            # New event
+            conn.execute(
+                "INSERT INTO events (event_id, sku, partition, offset, version, 
+kind, quantity) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                event_tuple
+            )
+            accepted += 1
+            skus_to_rebuild.add(sku)
+            if partition not in partitions_to_update or offset > 
+partitions_to_update[partition]:
+                partitions_to_update[partition] = offset
+
+        # Rebuild inventory for affected SKUs
+        for sku in skus_to_rebuild:
+            _rebuild_sku(conn, sku)
+
+        # Update checkpoints high-water marks
+        for partition, max_off in partitions_to_update.items():
+            curr = conn.execute(
+                "SELECT offset FROM checkpoints WHERE partition=?",
+                (partition,)
+            ).fetchone()
+            if curr is None:
+                conn.execute(
+                    "INSERT INTO checkpoints (partition, offset) VALUES (?, ?)",
+                    (partition, max_off)
+                )
+            elif max_off > curr[0]:
+                conn.execute(
+                    "UPDATE checkpoints SET offset=? WHERE partition=?",
+                    (max_off, partition)
+                )
+
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        if not in_tx:
+            conn.commit()
+
+        return {"accepted": accepted, "duplicates": duplicates}
+
+    except Exception:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        if not in_tx:
+            conn.rollback()
+        raise
+
+
+def snapshot(conn):
+    inventory = dict(conn.execute("SELECT sku, quantity FROM 
+inventory").fetchall())
+    checkpoints = dict(conn.execute("SELECT partition, offset FROM 
+checkpoints").fetchall())
+    return {
+        "inventory": inventory,
+        "checkpoints": checkpoints
+    }
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 60, $0.00):
+```
+python -m unittest discover -s tests -v
+```
+
+Tool:
+<returncode>
+0
+<output>
+test_conflict_same_id_different_content 
+(test_contract.TestContract.test_conflict_same_id_different_content) ... ok
+test_conflict_same_partition_offset_different_id 
+(test_contract.TestContract.test_conflict_same_partition_offset_different_id) 
+... ok
+test_conflict_within_same_batch 
+(test_contract.TestContract.test_conflict_within_same_batch) ... ok
+test_delete_and_resurrection_and_zero_quantity 
+(test_contract.TestContract.test_delete_and_resurrection_and_zero_quantity) ... 
+ok
+test_delete_kind_and_quantity 
+(test_contract.TestContract.test_delete_kind_and_quantity) ... ok
+test_exact_redelivery_same_batch_and_across_batches 
+(test_contract.TestContract.test_exact_redelivery_same_batch_and_across_batches)
+... ok
+test_generator_exception_propagation_and_atomicity 
+(test_contract.TestContract.test_generator_exception_propagation_and_atomicity) 
+... ok
+test_generator_input (test_contract.TestContract.test_generator_input) ... ok
+test_initialize_caller_in_tx 
+(test_contract.TestContract.test_initialize_caller_in_tx) ... ok
+test_input_immutability (test_contract.TestContract.test_input_immutability) ...
+ok
+test_offset_gaps_and_arrival_below_checkpoint 
+(test_contract.TestContract.test_offset_gaps_and_arrival_below_checkpoint) ... 
+ok
+test_reopen_file_backed_database 
+(test_contract.TestContract.test_reopen_file_backed_database) ... ok
+test_reordered_delivery_smoke 
+(test_contract.TestContract.test_reordered_delivery_smoke) ... ok
+test_signed_quantities_negative_stock 
+(test_contract.TestContract.test_signed_quantities_negative_stock) ... ok
+test_transaction_handling_caller_in_tx_commit 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_commit) ... 
+ok
+test_transaction_handling_caller_in_tx_rollback 
+(test_contract.TestContract.test_transaction_handling_caller_in_tx_rollback) ...
+ok
+test_transaction_handling_caller_no_tx 
+(test_contract.TestContract.test_transaction_handling_caller_no_tx) ... ok
+test_v1_upgrade (test_contract.TestContract.test_v1_upgrade) ... ok
+test_validation_missing_and_invalid_fields 
+(test_contract.TestContract.test_validation_missing_and_invalid_fields) ... ok
+test_version_tie_broken_by_event_id_alphabetical 
+(test_contract.TestContract.test_version_tie_broken_by_event_id_alphabetical) 
+... ok
+test_reordered_delivery (test_smoke.Smoke.test_reordered_delivery) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.022s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 61, $0.00):
+```
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT
+```
+
+Tool:
+<returncode>
+-1
+<output>
+
+<exception_info>
+action was not executed
+
+Exit:
+
+Saved trajectory to '/logs/agent/mini-swe-agent.trajectory.json'

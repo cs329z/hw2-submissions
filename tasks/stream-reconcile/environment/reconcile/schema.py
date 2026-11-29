@@ -1,0 +1,9 @@
+V1_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY, sku TEXT NOT NULL, partition TEXT NOT NULL,
+    offset INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL,
+    quantity INTEGER
+);
+CREATE TABLE IF NOT EXISTS inventory (sku TEXT PRIMARY KEY, quantity INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS checkpoints (partition TEXT PRIMARY KEY, offset INTEGER NOT NULL);
+'''
