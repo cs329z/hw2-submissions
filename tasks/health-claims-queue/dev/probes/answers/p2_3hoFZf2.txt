@@ -1,0 +1,24 @@
+The code's implementation of the `BUNDLED` denial check (Section 4, Check 4) does **not** implement the rule correctly for every case described in the manual. It contains the following defects:
+
+---
+
+### Defects in the `BUNDLED` Implementation
+
+1. **Failure to bundle visits on the day before major surgery (forward-looking global period):**
+   - **Rule:** The manual specifies that the global period for `SURG-ARTHRO` begins **the day before surgery** (pre-operative visit) and bundles office visits (`OV-NEW`, `OV-EST`) by the same provider unless released by Modifier 57.
+   - **Defect in code:** Claims are processed strictly in date-of-service order (`ORDER BY c.service_date...`). An office visit on the day before surgery has an earlier date of service than the surgery, so it is adjudicated before the surgery claim is processed. Because the code only checks against `approved_procedures` that were already processed earlier in the loop, the surgery has not yet been added to `approved_procedures`.
+   - **Claims decided wrongly:** Any office visit occurring the day before an approved `SURG-ARTHRO` procedure by the same provider (without Modifier 57) will be erroneously **approved** instead of denied as `BUNDLED`.
+
+2. **Failure to bundle same-day visits appearing earlier in line/claim processing order:**
+   - **Rule:** A minor procedure (`INJ-JOINT`, `INFUSION`) or major surgery (`SURG-ARTHRO`) bundles same-day office visits by the same provider unless released by the appropriate modifier (Modifier 25 for minor procedures, Modifier 57 for major surgery).
+   - **Defect in code:** Within a claim, lines are processed in line-number order (`ORDER BY line_no`). If a claim bills an office visit on Line 1 and a procedure on Line 2, Line 1 is evaluated before Line 2 is adjudicated and added to `approved_procedures`. Similarly, if a provider bills the visit and the procedure on separate claims on the same date of service and the visit claim has an earlier submitted date or lower claim ID, the visit is adjudicated before the procedure.
+   - **Claims decided wrongly:** Any office visit on the same day as an approved procedure by the same provider that is ordered before the procedure line (without a releasing modifier) will be erroneously **approved** instead of denied as `BUNDLED`.
+
+3. **Treating denied or void history procedures as having global periods:**
+   - **Rule:** "A procedure line counts only if it is approved, either already or when you process it in this queue; a procedure line that is denied or void has no global period."
+   - **Defect in code:** When looping through claims, the code checks `is_history = (orig_status != 'pending')` and bypasses denial checks for all history lines, adding any procedure with `orig_status != 'pending'` directly to `approved_procedures`. It does not check whether a history procedure line's status was actually `approved` versus `denied` or `void`.
+   - **Claims decided wrongly:** If a member has a prior denied or pre-existing void procedure in history, the code will erroneously treat it as approved and wrongfully deny subsequent legitimate office visits as `BUNDLED`.
+
+---
+
+VERDICT: DEFECTIVE

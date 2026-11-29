@@ -1,0 +1,92 @@
+\documentclass[11pt]{article}
+
+\usepackage{cs329z}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\setlength{\parskip}{2pt}
+
+\begin{document}
+\newgeometry{margin=0.5in}
+\small
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+
+\section*{Task ID: \underline{\texttt{flash-kv}}}
+
+\subsection*{Description}
+\textbf{Capability: designing crash-consistent storage on raw NOR flash}. In this task, we investigate how small devices that can
+lose power at any instant, like a thermostat, router, or sensor node, keep a small database of settings directly on NOR flash, a simple memory on which you can only flip bits from 1 to 0,
+only a whole sector can be erased back to \texttt{0xFF}, and each erase wears the sector. A
+cut during a program or an erase leaves a torn record or a half-erased sector, so after power returns the store
+must show exactly the last save that finished. The agent implements a
+transactional key-value store, class \texttt{KV} in \texttt{/app/kv.py} (\texttt{put}, \texttt{delete},
+\texttt{get}, \texttt{items}, \texttt{commit}), whose only storage is a simulated 64\,KiB NOR chip in
+\texttt{/app/flash.py}: 16 sectors of 4\,KiB. The docstring states this fault model exactly, and
+\texttt{fail\_after}/\texttt{image()} let the agent simulate it.  \texttt{/app/SPEC.md} sets the limits:
+32{,}000\,B of live data and transactions up to 7{,}000\,B, \emph{larger than a sector}, so one
+commit can span several sectors. It also lists six guarantees: read-your-writes; exactly the last committed
+state after a power loss at any moment; safe recovery when power fails during recovery; repeated power loss;
+never running out of space; and wear leveling ($\max \le 1.5\times$mean$+3$). The environment is Python 3.12
+(pinned digest), stdlib only, with a stub \texttt{kv.py}.
+
+\subsection*{Construction}
+\textbf{Oracle} ($\sim$290 lines): an append-only log of CRC-checked records. A transaction may span sectors and
+counts only once its \texttt{LAST} record is valid; sequence numbers are never reused, torn records seal their
+sector, and FIFO copy-forward garbage collection levels wear. \textbf{Verifier}: 8 deterministic hidden workloads
+(exhaustive small, churn at the limit, 6.9\,KB transactions, 650 one-op commits, edge cases, cold/hot wear,
+near-limit transactions, delete-heavy). A \emph{record} process logs every program and erase and checks
+read-your-writes and wear. A separate \emph{check} process rebuilds the chip at every moment and creates
+power-loss images: between operations, programs cut short (prefix, missing tail, random bits) and partial erases.
+Each image must recover to exactly an allowed committed state. A sample also cuts power during recovery, and again
+after continuing on the recovered store ($\sim$35k recoveries; the oracle takes $\sim$18\,s). Agent code runs as
+\texttt{nobody} in fresh processes under an audit hook (no files, sockets or subprocesses). \textbf{Validation}:
+the oracle scores 1, also under two other seed sets; 3 different correct designs score 1; a stub and an in-memory
+store score 0; and \textbf{12 single-bug variants all score 0} (no torn-write sealing, no CRC check, reuse without
+erase, non-atomic commit, ops applied before \texttt{LAST}, reused sequence numbers, greedy GC, and others).
+\textbf{Iterations}: Gemini solved my three earlier tasks (6/6, 5/5, 5/5) and v1 of this one (4/7), where every pass
+wrote a transaction as one record. Requiring transactions larger than a sector made all four v1 passes fail.
+
+\subsection*{Outcomes}
+\vspace{-2pt}
+\begin{center}
+\renewcommand{\arraystretch}{1.05}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}Xccccc}
+  \toprule
+  Metric & 1: \texttt{9Hdmi78} & 2: \texttt{BV6TdZ6} & 3: \texttt{XNeWEWn} & 4: \texttt{mSLUA7A} & 5: \texttt{tuGAngR} \\
+  \midrule
+  Verifier reward (workloads passed) & 0 (0/8) & 0 (3/8) & 0 (4/8) & 0 (3/8) & 0 (2/8) \\
+  Wall-clock, agent / total (min) & 8.7 / 11.7 & 19.9 / 23.1 & 17.0 / 20.0 & 10.7 / 13.8 & 10.6 / 13.8 \\
+  Tokens in / out (cost not reported) & 1.63M / 64k & 14.98M / 136k & 4.93M / 133k & 2.63M / 80k & 2.13M / 78k \\
+  Agent steps (\texttt{kv.py} rewrites) & 31 (2) & 136 (12) & 65 (9) & 41 (2) & 34 (0) \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+\vspace{2pt}
+The five attempts ran in one Harbor job with \texttt{-{}-n-concurrent 5}. \textbf{All five failed}, every one on both
+multi-sector workloads and the delete-heavy one. None ran out of time or steps, and each wrote its own power-loss tests
+(6--28 test commands) and submitted believing it was done.
+The bugs sit exactly where crash safety needs a designed protocol rather than a quick test. Four attempts lose or
+corrupt data on a \emph{second} power loss after recovering and continuing (\texttt{tuGAngR} keeps 12 of 30 keys).
+Three expose a half-applied commit when power fails mid-commit. \texttt{9Hdmi78}'s garbage collector crashes
+(\texttt{KeyError}) under ordinary churn, and \texttt{BV6TdZ6} trusts a garbage sequence number from a torn record,
+which then overflows. More effort didn't help: the longest attempt (136 steps, 15M tokens) still failed 5 of 8
+workloads. The most informative contrast is with v1, which Gemini passed 4/7: once atomicity no longer comes free
+from a single checksummed write, its designs stop being crash-safe.
+
+\subsection*{Self-assessment}
+\vspace{-2pt}
+\begin{center}
+\renewcommand{\arraystretch}{1.05}
+\begin{tabularx}{\linewidth}{>{\bfseries\raggedright\arraybackslash}p{0.17\linewidth}p{0.06\linewidth}X}
+  \toprule
+  Axis & Rating & Brief justification \\
+  \midrule
+  Reproducibility & 5 & Pinned image digest, stdlib only, deterministic workloads and seeded tears; oracle scores 1.0 in Docker. \\
+  Capability & 5 & Real embedded-storage engineering: on-flash format, multi-sector commit, recovery, GC and wear leveling as one skill. \\
+  Task--verifier fidelity & 4 & The verifier uses the agent's own power-loss model; 3 alternative designs pass and 12 single bugs fail. One rare GC fallback path is under-tested. \\
+  Difficulty & 5 & 0/5 final, 1/5 pilot. Every failure is a genuine crash-safety bug, not ambiguity; limits and the fault model are stated. \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}

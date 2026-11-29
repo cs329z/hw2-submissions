@@ -1,0 +1,328 @@
+--- a/autograder/loader.py
++++ b/autograder/loader.py
+@@ -1,35 +1,85 @@
+-"""Import student submissions.
++"""Import student submissions -- always in a separate process.
+ 
+ A submission is a directory containing solution.py, which must define
+-shortest_path(graph, source, target).
++shortest_path(graph, source, target), plus optional helper modules that
++solution.py imports (e.g. `import helpers`).
++
++Student code never runs inside the grader's own process: every import and
++every call happens in a freshly forked child (see runner.py). A child starts
++from the grader's clean state, so modules, globals, and helper-module names
++can never leak between students or between tests, and a child that hangs,
++crashes, or exits only affects its own test.
+ """
+ 
+-import importlib
++import multiprocessing
++import os
+ import sys
++from dataclasses import dataclass
+ from pathlib import Path
+ 
+ ENTRY_POINT = "shortest_path"
++IMPORT_TIMEOUT_SEC = 10
+ 
++_FORK = multiprocessing.get_context("fork")
+ 
++
+ class SubmissionError(Exception):
+     """Raised when a submission cannot be loaded."""
+ 
+ 
+-def load_submission(submission_dir):
+-    """Import a student's solution.py and return their shortest_path function."""
+-    submission_dir = Path(submission_dir)
+-    if not (submission_dir / "solution.py").is_file():
+-        raise SubmissionError(f"{submission_dir}: missing solution.py")
++@dataclass(frozen=True)
++class Submission:
++    directory: Path
+ 
+-    sys.path.insert(0, str(submission_dir))
+-    try:
+-        module = importlib.import_module("solution")
+-    except Exception as exc:  # syntax errors, import-time crashes, ...
+-        raise SubmissionError(f"{submission_dir}: cannot import solution.py ({exc!r})") from exc
+-    finally:
+-        sys.path.remove(str(submission_dir))
+ 
++def import_entry_point(directory: Path):
++    """Import solution.py from `directory`. Only ever called in a child process."""
++    sys.path.insert(0, str(directory))
++    module = __import__("solution")
+     func = getattr(module, ENTRY_POINT, None)
+     if not callable(func):
+-        raise SubmissionError(f"{submission_dir}: solution.py does not define {ENTRY_POINT}()")
++        raise SubmissionError(f"solution.py does not define {ENTRY_POINT}()")
+     return func
++
++
++def _silence_output() -> None:
++    devnull = os.open(os.devnull, os.O_WRONLY)
++    os.dup2(devnull, 1)
++    os.dup2(devnull, 2)
++
++
++def _check_import(directory: Path, conn) -> None:
++    _silence_output()
++    try:
++        import_entry_point(directory)
++    except BaseException as exc:  # syntax errors, import-time crashes, SystemExit, ...
++        conn.send(f"cannot import solution.py ({exc!r})")
++    else:
++        conn.send(None)
++
++
++def load_submission(submission_dir) -> Submission:
++    """Check (in a child process) that the submission imports and defines the entry point."""
++    directory = Path(submission_dir).resolve()
++    if not (directory / "solution.py").is_file():
++        raise SubmissionError(f"{submission_dir}: missing solution.py")
++
++    receiver, sender = _FORK.Pipe(duplex=False)
++    child = _FORK.Process(target=_check_import, args=(directory, sender), daemon=True)
++    child.start()
++    sender.close()
++    try:
++        if not receiver.poll(IMPORT_TIMEOUT_SEC):
++            raise SubmissionError(f"{submission_dir}: importing solution.py timed out")
++        try:
++            problem = receiver.recv()
++        except EOFError:
++            raise SubmissionError(f"{submission_dir}: process exited while importing solution.py")
++        if problem:
++            raise SubmissionError(f"{submission_dir}: {problem}")
++    finally:
++        if child.is_alive():
++            child.kill()
++        child.join()
++        receiver.close()
++    return Submission(directory)
+--- a/autograder/runner.py
++++ b/autograder/runner.py
+@@ -1,47 +1,117 @@
+-"""Run one student's function on every test case of a suite."""
++"""Run one student's submission on every test case of a suite.
+ 
+-import signal
+-import time
++Each call runs in its own forked child process:
++  1. the child imports the submission from scratch and reports "ready";
++  2. the parent starts the 2-second clock only then, so import time and the
++     grader's own work are never charged to the student;
++  3. if no result arrives in time, the parent kills the child (SIGKILL cannot be
++     caught, unlike a timer signal that student code could swallow).
++The child gets its own copy of the graph (fork copies memory), only plain
++values travel back (see _plain), and scoring happens in the parent.
++"""
+ 
++import multiprocessing
++
+ from . import reference
+ from .checker import score_answer
++from .loader import IMPORT_TIMEOUT_SEC, _silence_output, import_entry_point
+ 
+ CALL_TIMEOUT_SEC = 2
+ 
++_FORK = multiprocessing.get_context("fork")
+ 
+-class CallTimeout(Exception):
+-    pass
++NOT_A_PAIR = "<not a 2-tuple>"  # scored as a bad return value
+ 
+ 
+-def _on_alarm(signum, frame):
+-    raise CallTimeout()
++def _plain(answer):
++    """What grading looks at, copied into plain built-in values (runs in the child).
+ 
++    Only plain numbers, strings and lists travel back to the grader: an object
++    of a class defined in student code (e.g. a namedtuple result) cannot be
++    rebuilt in the grader's process, and unpickling objects made by untrusted
++    code would run that code there. The grade is unchanged: any 2-tuple keeps
++    both parts; a distance that is not a number, or a path that is not a list
++    of nodes (strings), earns nothing for that part.
++    """
++    if not (isinstance(answer, tuple) and len(answer) == 2):
++        return NOT_A_PAIR
++    distance, path = answer
++    if isinstance(distance, bool) or not isinstance(distance, (int, float)):
++        distance = None
++    elif isinstance(distance, float):
++        distance = float.__float__(distance)  # exact float, even for a subclass
++    else:
++        distance = int.__int__(distance)
++    if isinstance(path, list):
++        path = [str.__str__(node) if isinstance(node, str) else None for node in path]
++    else:
++        path = None
++    return distance, path
+ 
+-def call_student(func, case, deadline):
+-    """Call the student's function; return (answer, error_message)."""
+-    remaining = deadline - time.monotonic()
+-    if remaining <= 0:
+-        return None, f"timeout (>{CALL_TIMEOUT_SEC}s)"
+-    signal.signal(signal.SIGALRM, _on_alarm)
+-    signal.setitimer(signal.ITIMER_REAL, remaining)
++
++def _run_call(directory, graph, source, target, conn) -> None:
++    """Child process: import the submission, then make exactly one call."""
++    _silence_output()
+     try:
+-        answer = func(case.graph, case.source, case.target)
+-    except CallTimeout:
+-        return None, f"timeout (>{CALL_TIMEOUT_SEC}s)"
+-    except Exception as exc:
+-        return None, f"error: {type(exc).__name__}: {exc}"
++        func = import_entry_point(directory)
++    except BaseException as exc:
++        conn.send(("import-error", repr(exc)))
++        return
++    conn.send(("ready", None))
++    try:
++        answer = func(graph, source, target)
++    except BaseException as exc:  # includes SystemExit
++        conn.send(("error", f"{type(exc).__name__}: {exc}"))
++        return
++    try:
++        conn.send(("answer", _plain(answer)))
++    except Exception:  # an answer object that misbehaves while being inspected
++        conn.send(("bad-value", None))
++
++
++def call_student(submission, case):
++    """Return (answer, error_message) for one isolated, time-limited call."""
++    receiver, sender = _FORK.Pipe(duplex=False)
++    child = _FORK.Process(
++        target=_run_call,
++        args=(submission.directory, case.graph, case.source, case.target, sender),
++        daemon=True)
++    child.start()
++    sender.close()
++    try:
++        if not receiver.poll(IMPORT_TIMEOUT_SEC):
++            return None, "error: importing solution.py timed out"
++        try:
++            kind, payload = receiver.recv()
++        except EOFError:
++            return None, "error: process exited while importing solution.py"
++        if kind != "ready":
++            return None, f"error: {payload}"
++
++        if not receiver.poll(CALL_TIMEOUT_SEC):  # the call's own 2-second limit
++            return None, f"timeout (>{CALL_TIMEOUT_SEC}s)"
++        try:
++            kind, payload = receiver.recv()
++        except EOFError:
++            return None, "error: process exited during the call"
++        if kind == "answer":
++            return payload, None
++        if kind == "bad-value":
++            return NOT_A_PAIR, None
++        return None, f"error: {payload}"
+     finally:
+-        signal.setitimer(signal.ITIMER_REAL, 0)
+-    return answer, None
++        if child.is_alive():
++            child.kill()
++        child.join()
++        receiver.close()
+ 
+ 
+-def grade(func, suite) -> list[dict]:
+-    """Grade a student's function on every test case, in suite order."""
++def grade(submission, suite) -> list[dict]:
++    """Grade a submission on every test case, in suite order."""
+     results = []
+-    deadline = time.monotonic() + CALL_TIMEOUT_SEC
+     for case in suite:
+-        answer, error = call_student(func, case, deadline)
+-        expected = reference.expected_answer(case)
++        expected = reference.expected_answer(case)  # computed from the untouched graph
++        answer, error = call_student(submission, case)
+         if error is not None:
+             distance_points, path_points, status = 0, 0, error
+         else:
+--- a/autograder/reference.py
++++ b/autograder/reference.py
+@@ -1,17 +1,21 @@
+ """Staff reference solution used to compute the expected answer for each test."""
+ 
++import copy
+ import heapq
+ import math
+ 
+-# Expected answers, computed once per test and reused for every submission.
+-_EXPECTED: dict[str, tuple] = {}
++# Expected answers, keyed by the test case object (not its name), so different
++# suites that reuse a test name never share answers.
++_EXPECTED: dict[int, tuple] = {}
+ 
+ 
+ def expected_answer(case) -> tuple:
+     """Return the reference (distance, path) for a test case."""
+-    if case.name not in _EXPECTED:
+-        _EXPECTED[case.name] = dijkstra(case.graph, case.source, case.target)
+-    return _EXPECTED[case.name]
++    key = id(case)
++    if key not in _EXPECTED:
++        graph = copy.deepcopy(case.graph)
++        _EXPECTED[key] = (case, dijkstra(graph, case.source, case.target))
++    return _EXPECTED[key][1]
+ 
+ 
+ def dijkstra(graph: dict, source: str, target: str) -> tuple:
+--- a/autograder/checker.py
++++ b/autograder/checker.py
+@@ -8,10 +8,10 @@
+     if not (isinstance(answer, tuple) and len(answer) == 2):
+         return 0, 0, "bad return value (expected a (distance, path) tuple)"
+     distance, path = answer
+-    expected_distance, expected_path = expected
++    expected_distance, _expected_path = expected
+ 
+     distance_points = case.distance_points if same_distance(distance, expected_distance) else 0
+-    path_points = case.path_points if check_path(case, path, expected_distance, expected_path) else 0
++    path_points = case.path_points if check_path(case, path, expected_distance) else 0
+ 
+     if distance_points + path_points == case.max_points:
+         status = "ok"
+@@ -30,13 +30,29 @@
+     return distance == expected_distance
+ 
+ 
+-def check_path(case, path, expected_distance, expected_path) -> bool:
+-    """A path earns credit if it is a shortest path from source to target."""
++def check_path(case, path, expected_distance) -> bool:
++    """A path earns credit if it is *a* shortest path from source to target.
++
++    Any valid shortest path is accepted, not just the reference's choice.
++    """
+     if not isinstance(path, list):
+         return False
+     if math.isinf(expected_distance):
+         return path == []
+     if not path or path[0] != case.source or path[-1] != case.target:
+         return False
+-    # The path must be the shortest path.
+-    return path == expected_path
++    weight = path_weight(case.graph, path)
++    return weight is not None and weight == expected_distance
++
++
++def path_weight(graph: dict, path: list):
++    """Total weight of a path, or None if it uses an edge that does not exist."""
++    total = 0
++    try:
++        for u, v in zip(path, path[1:]):
++            if u not in graph or v not in graph[u]:
++                return None
++            total += graph[u][v]
++    except TypeError:  # unhashable node values
++        return None
++    return total
