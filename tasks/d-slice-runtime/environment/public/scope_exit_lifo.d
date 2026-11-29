@@ -1,0 +1,3 @@
+long trace;
+void hit(int n) { trace=trace*10+n; }
+long entry(int n) { { scope(exit) hit(1); scope(exit) hit(2); hit(3); } return trace+n; }
