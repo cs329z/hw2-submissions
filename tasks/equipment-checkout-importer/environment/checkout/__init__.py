@@ -1,0 +1,1 @@
+"""Campus equipment checkout inventory."""

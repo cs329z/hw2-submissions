@@ -1,0 +1,82 @@
+\documentclass[11pt]{article}
+
+\usepackage{cs329z}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+
+
+\begin{document}
+\newgeometry{margin=0.55in}
+\small
+\setlength{\parskip}{3pt}
+
+\section*{Task ID: \texttt{digits-data-audit}}
+
+\subsection*{Description}
+The agent writes \texttt{/app/audit.py}, a reusable data-QA tool (\texttt{--train --test --out}) that finds two
+problems in a vendor-labelled digits delivery: \textbf{test images leaked from training} (a training image
+translated by $\le$1 pixel with zero fill, plus fresh noise) and \textbf{annotators who systematically swapped a
+pair of digits}. It must report every leak with its source id and every swapped image with its correct label.
+Capability: auditing data for silent problems that inflate benchmark scores, as a tool that generalizes beyond
+the one dataset in view. Environment: Python~3.12 + NumPy; initial assets are \texttt{/app/data/\{train,test\}.npz}
+(1{,}348 / 424 UCI 8$\times$8 digits with $\sigma{=}0.5$ sensor noise, ids, labels, 12 annotator ids), with 30 leaks,
+two swaps (\texttt{ann\_07} 4$\leftrightarrow$9, \texttt{ann\_11} 1$\leftrightarrow$7) and a low-contrast decoy
+annotator (\texttt{ann\_03}, correct labels) whose scattered confusions out-rank a real swapper.
+
+\subsection*{Construction}
+A deterministic NumPy generator (\texttt{tests/generate.py}) plants leaks, swaps and decoys from a distribution the
+instruction states exactly (0--40 leaks, 0--3 swaps, 0--2 faint annotators at 25--50\% contrast) and enforces the
+stated separation (leak $\le$7.5 from its source, everything else $\ge$9.0, under the best of 9 translations). The
+verifier reruns the agent's \texttt{audit.py} on the visible delivery and on \textbf{three hidden deliveries built
+at grading time} (3 swaps + faint at 25\% + 12 leaks; no swaps + 2 faint + no leaks; 1 swap + 40 leaks) and requires
+exact set equality of (test, source) pairs and (id, label) pairs on all four (binary reward). Validation: the
+reference auditor (shift-aware nearest neighbour + symmetric per-annotator k-NN confusion) is exact on
+\textbf{300/300} random deliveries (\texttt{dev/digits\_oracle\_sweep.py}); a 12-variant matrix
+(\texttt{dev/digits\_verifier\_matrix.py}) accepts two different correct auditors and rejects doing nothing,
+overfit auditors (largest-gap threshold, ``always 30 leaks'', ``always two swaps'', hard-coded answers), shortcuts
+(unshifted dedup finds 1/30 leaks; flagging every k-NN disagreement adds 63 false positives) and crashes.
+
+\subsection*{Outcomes}
+\vspace{-4pt}
+\begin{center}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}Xccccc}
+  \toprule
+  Metric & Attempt 1 & Attempt 2 & Attempt 3 & Attempt 4 & Attempt 5 \\
+  \midrule
+  Verifier reward & 1 & 1 & 1 & 1 & 1 \\
+  Wall-clock time (trial) & 3.1 min & 9.3 min & 4.4 min & 3.6 min & 5.7 min \\
+  Tokens (prompt+completion) / commands & 0.43M / 31 & 1.87M / 64 & 1.06M / 43 & 0.78M / 35 & 1.26M / 50 \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+\vspace{-4pt}
+All five attempts passed every delivery exactly (run on Harbor's Modal backend; OpenRouter did not report cost).
+The most informative attempt is \#2: its first auditor was exact on the visible data, but the agent wrote its own
+delivery simulator (step 33), which produced \textbf{99 ``leaks'' instead of 40} because faint images sit close to
+each other. It diagnosed this over steps 35--53 and fixed it by using a stated fact (leak sources are
+normal-contrast), then re-ran its simulator before submitting. Every pilot agent did the same kind of
+self-testing, which is why hidden deliveries did not separate it from a correct tool. This was the third design: a
+4/7/9-bug NumPy training-pipeline debugging task and a single-delivery version of this audit passed 10 of 12
+pilots, and the other two failed only on a crash in my own first verifier after the agent had fixed every bug. My reading: when a task is precisely specified and its output is exactly checkable,
+Gemini~3.8 Flash turns the specification into an algorithm and stress-tests it, so the task does not reach
+frontier difficulty; the one failure we observed in Section~3 was an expert-level Terminal-Bench task.
+
+\subsection*{Self-assessment}
+\vspace{-4pt}
+\begin{center}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{>{\bfseries\raggedright\arraybackslash}p{0.2\linewidth}p{0.1\linewidth}X}
+  \toprule
+  Axis & Rating (1--5) & Brief justification \\
+  \midrule
+  Reproducibility & 5 & Pinned image, deterministic generator and hidden seeds; oracle reward 1 on local Docker. \\
+  Capability & 4 & Realistic data-QA tool; needs exploration, hypotheses and iteration, but at small scale. \\
+  Task--verifier fidelity & 5 & Every check is stated; 300/300 oracle sweep; 12-variant matrix incl.\ alt.\ solutions. \\
+  Difficulty & 1 & Solved 5/5 here and 3/3 in this design's pilot; no genuine failure observed. \\
+  \bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}
