@@ -1,0 +1,135 @@
+diff -ruN a/src/lib/dhcp/iface_mgr.h b/src/lib/dhcp/iface_mgr.h
+--- a/src/lib/dhcp/iface_mgr.h	2026-11-15 18:29:00
++++ b/src/lib/dhcp/iface_mgr.h	2026-11-15 18:29:00
+@@ -567,6 +567,29 @@
+         ifaces_container_.push_back(iface);
+     }
+ 
++    /// @brief Removes an interface from the collection.
++    ///
++    /// The lookup cache is invalidated when it refers to the removed
++    /// interface.
++    ///
++    /// @param ifname Name of the interface to remove.
++    /// @return true if an interface with that name was removed.
++    bool erase(const std::string& ifname) {
++        auto& idx = ifaces_container_.get<2>();
++        auto it = idx.find(ifname);
++        if (it == idx.end()) {
++            return (false);
++        }
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            if (cache_ && (cache_->getName() == ifname)) {
++                cache_.reset();
++            }
++        }
++        idx.erase(it);
++        return (true);
++    }
++
+     /// @brief Lookup by interface index.
+     ///
+     /// @param ifindex The index of the interface to find.
+diff -ruN a/src/lib/dhcp/iface_mgr_linux.cc b/src/lib/dhcp/iface_mgr_linux.cc
+--- a/src/lib/dhcp/iface_mgr_linux.cc	2026-11-15 18:29:00
++++ b/src/lib/dhcp/iface_mgr_linux.cc	2026-11-16 13:06:16
+@@ -32,6 +32,8 @@
+ #include <util/io/sockaddr_util.h>
+ 
+ #include <boost/array.hpp>
++#include <map>
++#include <vector>
+ #include <boost/static_assert.hpp>
+ 
+ #include <fcntl.h>
+@@ -460,6 +462,43 @@
+     // addr_info. It will be released later using release_info(addr_info).
+     nl.rtnl_process_reply(addr_info);
+ 
++    // First pass: what does the kernel currently have?
++    std::map<string, unsigned int> current;
++    for (auto const& msg : link_info) {
++        struct ifinfomsg* interface_info = static_cast<ifinfomsg*>(NLMSG_DATA(msg));
++        int len = msg->nlmsg_len;
++        len -= NLMSG_LENGTH(sizeof(*interface_info));
++        nl.parse_rtattr(attribs_table, IFLA_RTA(interface_info), len);
++        const char* tmp = static_cast<const char*>(RTA_DATA(attribs_table[IFLA_IFNAME]));
++        if (interface_info->ifi_index >= 0) {
++            current[string(tmp)] = static_cast<unsigned int>(interface_info->ifi_index);
++        }
++    }
++
++    if (update_only) {
++        // An interface that disappeared, or that was deleted and re-created
++        // (the kernel then assigns a new index), is a different device: the
++        // stale Iface and any socket bound to its old index are useless.
++        std::vector<IfacePtr> stale;
++        for (auto const& iface : ifaces_) {
++            auto it = current.find(iface->getName());
++            if ((it == current.end()) || (it->second != iface->getIndex())) {
++                stale.push_back(iface);
++            }
++        }
++        for (auto const& iface : stale) {
++            iface->closeSockets();
++            ifaces_.erase(iface->getName());
++        }
++        if (!stale.empty()) {
++            // Sockets were closed above: rebuild the cache behind
++            // hasOpenSocket(), otherwise openSockets4(skip_opened=true) in
++            // the retry logic believes the replacement already has one.
++            clearBoundAddresses();
++            collectBoundAddresses();
++        }
++    }
++
+     // Now build list with interface names
+     for (auto const& msg : link_info) {
+         // Required to display information about interface
+@@ -502,6 +541,22 @@
+         } else {
+             // Tunnels can have no LL_ADDR. RTA_PAYLOAD doesn't check it and
+             // try to dereference it in this manner
++        }
++
++        if (!created) {
++            // Addresses removed from the interface must disappear from
++            // Kea's view as well; ipaddrs_get() only ever adds.
++            Iface fresh(iface_name, interface_info->ifi_index);
++            nl.ipaddrs_get(fresh, addr_info);
++            std::vector<IOAddress> gone;
++            for (auto const& addr : iface->getAddresses()) {
++                if (!fresh.hasAddress(addr.get())) {
++                    gone.push_back(addr.get());
++                }
++            }
++            for (auto const& addr : gone) {
++                iface->delAddress(addr);
++            }
+         }
+ 
+         nl.ipaddrs_get(*iface, addr_info);
+diff -ruN a/src/lib/dhcpsrv/parsers/ifaces_config_parser.cc b/src/lib/dhcpsrv/parsers/ifaces_config_parser.cc
+--- a/src/lib/dhcpsrv/parsers/ifaces_config_parser.cc	2026-11-15 18:29:00
++++ b/src/lib/dhcpsrv/parsers/ifaces_config_parser.cc	2026-11-15 18:29:00
+@@ -43,9 +43,16 @@
+     // Check for re-detect before calling parseInterfacesList()
+     bool re_detect = getBoolean(ifaces_config, "re-detect");
+     cfg->setReDetect(re_detect);
+-    if (re_detect && !test_mode_) {
+-        IfaceMgr::instance().clearIfaces();
+-        IfaceMgr::instance().detectIfaces();
++    if (re_detect) {
++        if (test_mode_) {
++            // A configuration check must see the interfaces that exist now,
++            // but it must not throw away the running server's interfaces
++            // and the sockets that are open on them.
++            IfaceMgr::instance().detectIfaces(true);
++        } else {
++            IfaceMgr::instance().clearIfaces();
++            IfaceMgr::instance().detectIfaces();
++        }
+     }
+ 
+     bool socket_type_specified = false;

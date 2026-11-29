@@ -1,0 +1,392 @@
+      PROGRAM GAGRED
+C
+C     GAGRED  -  STREAM GAUGE STAGE/DISCHARGE REDUCTION
+C
+C     HYDROLOGY SECTION, DATA PROCESSING GROUP
+C
+C     REV 1  03/79  ORIGINAL VERSION
+C     REV 2  09/81  EXCEEDANCE CLASSES, LEVEL COUNTS
+C     REV 3  06/84  TWO POINT FILTER ON REDUCED DISCHARGE
+C     REV 4  11/86  RATING CHECK LISTING FOR THE TOP STATION
+C     REV 5  02/88  RECORD GAP FIGURES FOR THE NETWORK AUDIT
+C     REV 6  07/89  MIN/MAX RATIO COLUMN, ECHO OF CONTROL VALUES
+C
+C     INPUT   UNIT 5   CARD DECK, SEE CARDS.TXT
+C     OUTPUT  UNIT 6   PRINTED REPORT
+C
+      PARAMETER (MAXSTA=12, MAXPT=10)
+      CHARACTER*80 CARD
+      CHARACTER*20 TITLE
+      CHARACTER*12 CNAME, STANAM
+      CHARACTER*4 CID, STAID, CWORD
+      CHARACTER*1 CTYPE, QFLAG
+      DOUBLE PRECISION DSUM, DWT, DVOL, CMS
+      INTEGER*2 MAXT
+      DIMENSION IORD(MAXSTA)
+      COMMON /STAM/ MAXT(MAXSTA)
+      COMMON /STAC/ STAID(MAXSTA), STANAM(MAXSTA)
+      COMMON /STAI/ NSTA, NPT(MAXSTA), NRD(MAXSTA), ICLS(MAXSTA),
+     1              LASTT(MAXSTA), NEXC(MAXSTA)
+      COMMON /STAR/ DATUM(MAXSTA), SCALE(MAXSTA),
+     1              RTAB(2,MAXPT,MAXSTA), QMAX(MAXSTA), QMIN(MAXSTA),
+     2              QLAST(MAXSTA), VOL(MAXSTA), AVG(MAXSTA)
+      COMMON /STAD/ DSUM(MAXSTA), DWT(MAXSTA)
+      COMMON /CTL/ QREF, STEP, IBASE, NORPH, NSKIP, NREJ, NNOR, LEFT,
+     1             NHIST(6), NGAP, ISQ
+      EQUIVALENCE (CWORD, IWORD)
+C     CUBIC FEET PER SECOND TO CUBIC METRES PER SECOND
+      DATA CMS /0.0283168/
+C
+      NSTA = 0
+      NCARD = 0
+      NBAD = 0
+      NORPH = 0
+      NSKIP = 0
+      NREJ = 0
+      NNOR = 0
+      LEFT = 0
+      NGAP = 0
+      ISQ = 0
+      QREF = 100.0
+      STEP = 0.5
+      IBASE = 0
+      TITLE = 'UNTITLED RUN'
+      DO 5 I = 1, 6
+         NHIST(I) = 0
+    5 CONTINUE
+C
+C     READ THE DECK, ONE CARD AT A TIME
+C
+   10 READ (5, 900, END=200) CARD
+      NCARD = NCARD + 1
+      CTYPE = CARD(1:1)
+      IF (CTYPE .EQ. 'H') GO TO 20
+      IF (CTYPE .EQ. 'S') GO TO 30
+      IF (CTYPE .EQ. 'T') GO TO 40
+      IF (CTYPE .EQ. 'R') GO TO 50
+      IF (CTYPE .EQ. 'E') GO TO 200
+      IF (CTYPE .EQ. 'C') GO TO 10
+      NBAD = NBAD + 1
+      GO TO 10
+C
+C     H  RUN HEADER
+C
+   20 READ (CARD, 910) TITLE, QREF, STEP, IBASE
+      IF (QREF .LE. 0.0) QREF = 100.0
+      IF (STEP .LT. 0.05) STEP = 0.5
+      GO TO 10
+C
+C     S  STATION DEFINITION (A REPEATED STATION IS REDEFINED)
+C
+   30 READ (CARD, 920) CID, CNAME, DAT, SCL, ICL
+      K = LOOKUP (CID)
+      IF (K .GT. 0) GO TO 35
+      IF (NSTA .GE. MAXSTA) THEN
+         NSKIP = NSKIP + 1
+         GO TO 10
+      END IF
+      NSTA = NSTA + 1
+      K = NSTA
+      STAID(K) = CID
+      NPT(K) = 0
+      NRD(K) = 0
+      LASTT(K) = 0
+      NEXC(K) = 0
+      MAXT(K) = 0
+      QMAX(K) = 0.0
+      QMIN(K) = 0.0
+      QLAST(K) = 0.0
+      VOL(K) = 0.0
+      DSUM(K) = 0.0D0
+      DWT(K) = 0.0D0
+   35 STANAM(K) = CNAME
+      DATUM(K) = DAT
+      IF (SCL .EQ. 0.0) SCL = 1.0
+      SCALE(K) = SCL
+      ICLS(K) = ICL
+      GO TO 10
+C
+C     T  RATING TABLE POINT
+C
+   40 READ (CARD, 930) CID, STG, Q
+      K = LOOKUP (CID)
+      IF (K .EQ. 0) THEN
+         NORPH = NORPH + 1
+         GO TO 10
+      END IF
+      IF (NPT(K) .GE. MAXPT) THEN
+         NSKIP = NSKIP + 1
+         GO TO 10
+      END IF
+      CALL TABINS (RTAB(1,1,K), NPT(K), STG, Q)
+      GO TO 10
+C
+C     R  STAGE READING
+C
+   50 READ (CARD, 940) CID, IDAY, IMIN, STG, QFLAG
+      K = LOOKUP (CID)
+      IF (K .EQ. 0) THEN
+         NORPH = NORPH + 1
+         GO TO 10
+      END IF
+      CALL REDUCE (K, IDAY, IMIN, STG, QFLAG)
+      GO TO 10
+C
+C     END OF DECK.  STATION MEANS, RANKING
+C
+  200 CONTINUE
+      DVOL = 0.0D0
+      DO 210 K = 1, NSTA
+         AVG(K) = 0.0
+         IF (DWT(K) .GT. 0.0D0) AVG(K) = DSUM(K)/DWT(K)
+         DVOL = DVOL + VOL(K)
+         IORD(K) = K
+  210 CONTINUE
+      CALL SHSORT (AVG, IORD, NSTA)
+C
+C     STATION LISTING
+C
+      WRITE (6, 950) TITLE, NCARD
+      WRITE (6, 955)
+      ICK = 0
+      DO 230 I = 1, NSTA
+         K = IORD(I)
+         AVGM = AVG(K)*CMS
+         MT = MAXT(K)
+         IDAYM = MT/1440 + 1
+         IMINM = MOD(MT, 1440)
+         IPCT = 0
+         IF (NRD(K) .GT. 0) IPCT = NINT(100.0*NEXC(K)/NRD(K))
+         RATIO = QMIN(K)/QMAX(K)
+         WRITE (6, 960) I, STAID(K), STANAM(K), NRD(K), AVG(K), AVGM,
+     1                  QMAX(K), QMIN(K), IDAYM, IMINM, VOL(K),
+     2                  NEXC(K), IPCT, RATIO
+         CWORD = STAID(K)
+         ICK = ICK*8191 + IWORD + NEXC(K)
+  230 CONTINUE
+      WRITE (6, 970) (NHIST(I), I = 1, 6)
+C
+C     RATING CHECK LISTING FOR THE TOP RANKED STATION
+C
+      IF (NSTA .EQ. 0) GO TO 260
+      K = IORD(1)
+      IF (NPT(K) .LT. 2) GO TO 260
+      HLO = RTAB(1,1,K)
+      HHI = RTAB(1,NPT(K),K)
+      WRITE (6, 975) STAID(K), STEP
+      DO 250 H = HLO, HHI, STEP
+         Q = RATING (RTAB(1,1,K), NPT(K), H)
+         WRITE (6, 980) H, Q
+  250 CONTINUE
+  260 CONTINUE
+C
+C     RUN TOTALS
+C
+      WRITE (6, 990) NSTA, NREJ, NNOR, NORPH, NSKIP, NBAD
+      WRITE (6, 995) LEFT, DVOL, MOD(ICK, 100003)
+      WRITE (6, 997) NGAP, ISQ
+      WRITE (6, *) 'CONTROL', QREF, STEP, IBASE
+      STOP
+C
+  900 FORMAT (A80)
+  910 FORMAT (2X, A20, F8.2, F6.2, I6)
+  920 FORMAT (2X, A4, 1X, A12, F7.2, F6.3, I3)
+  930 FORMAT (2X, A4, 2F8.2)
+  940 FORMAT (2X, A4, I3, I5, F7.2, 1X, A1)
+  950 FORMAT ('1GAGRED  STAGE/DISCHARGE REDUCTION', 3X, A20, 3X,
+     1        'CARDS', I6)
+  955 FORMAT ('0RK STA  NAME          NRD    AVG CFS       AVG CMS',
+     1        '   MAX CFS   MIN CFS  DAY  MIN    VOL MCF EXC PCT',
+     2        ' RATIO')
+  960 FORMAT (1X, I2, 1X, A4, 1X, A12, I5, F11.2, 1PE14.6, 0PF10.2,
+     1        F10.2, I5, I5, F11.3, I4, I4, 1X, F5.3)
+  970 FORMAT ('0LEVELS', 6I6)
+  975 FORMAT ('0RATING CHECK  ', A4, 2X, 'STEP', F7.3)
+  980 FORMAT (1X, F9.3, E13.5)
+  990 FORMAT ('0STATIONS', I4, '  REJECTS', I6, '  NO RATING', I6,
+     1        '  ORPHANS', I6, '  SKIPPED', I6, '  BAD', I6)
+  995 FORMAT (' RESIDUAL MIN', I8, '  TOTAL VOL', F14.4, '  CHECK', I8)
+  997 FORMAT (' RECORD GAPS', I7, '  SUM OF SQUARED GAPS, MIN', I12)
+      END
+C
+C
+      INTEGER FUNCTION LOOKUP (CID)
+C
+C     INDEX OF STATION CID, ZERO IF NOT DEFINED
+C
+      PARAMETER (MAXSTA=12)
+      CHARACTER*4 CID, STAID
+      CHARACTER*12 STANAM
+      COMMON /STAC/ STAID(MAXSTA), STANAM(MAXSTA)
+      COMMON /STAI/ NSTA, NPT(MAXSTA), NRD(MAXSTA), ICLS(MAXSTA),
+     1              LASTT(MAXSTA), NEXC(MAXSTA)
+      LOOKUP = 0
+      DO 10 I = 1, NSTA
+         IF (STAID(I) .EQ. CID) LOOKUP = I
+   10 CONTINUE
+      RETURN
+      END
+C
+C
+      SUBROUTINE TABINS (TAB, N, STG, Q)
+C
+C     INSERT A POINT, KEEPING THE TABLE IN ASCENDING STAGE ORDER
+C
+      DIMENSION TAB(2,*)
+      J = N
+   10 IF (J .LT. 1) GO TO 20
+      IF (TAB(1,J) .LE. STG) GO TO 20
+      TAB(1,J+1) = TAB(1,J)
+      TAB(2,J+1) = TAB(2,J)
+      J = J - 1
+      GO TO 10
+   20 TAB(1,J+1) = STG
+      TAB(2,J+1) = Q
+      N = N + 1
+      RETURN
+      END
+C
+C
+      REAL FUNCTION RATING (TAB, N, H)
+C
+C     DISCHARGE AT STAGE H BY LINEAR INTERPOLATION IN THE RATING
+C     TABLE.  HELD AT THE FIRST POINT BELOW THE TABLE, LAST SEGMENT
+C     EXTENDED ABOVE IT.
+C
+      DIMENSION TAB(2,*)
+      IF (H .LE. TAB(1,1)) THEN
+         RATING = TAB(2,1)
+         RETURN
+      END IF
+      DO 10 J = 2, N
+         IF (H .LT. TAB(1,J)) GO TO 20
+   10 CONTINUE
+      J = N
+   20 DH = TAB(1,J) - TAB(1,J-1)
+      IF (DH .EQ. 0.0) THEN
+         RATING = TAB(2,J)
+         RETURN
+      END IF
+      RATING = TAB(2,J-1) + (H - TAB(1,J-1))*(TAB(2,J) - TAB(2,J-1))/DH
+      RETURN
+      END
+C
+C
+      REAL FUNCTION SMOOTH (Q)
+C
+C     TWO POINT FILTER TO DAMP INSTRUMENT NOISE
+C
+      SAVE QPREV, NCALL
+      DATA QPREV /0.0/, NCALL /0/
+      NCALL = NCALL + 1
+      IF (NCALL .EQ. 1) THEN
+         SMOOTH = Q
+      ELSE
+         SMOOTH = 0.75*Q + 0.25*QPREV
+      END IF
+      QPREV = Q
+      RETURN
+      END
+C
+C
+      SUBROUTINE REDUCE (K, IDAY, IMIN, STG, QFLAG)
+C
+C     REDUCE ONE STAGE READING OF STATION K
+C
+      PARAMETER (MAXSTA=12, MAXPT=10)
+      CHARACTER*1 QFLAG
+      DOUBLE PRECISION DSUM, DWT
+      INTEGER*2 MAXT
+      COMMON /STAM/ MAXT(MAXSTA)
+      COMMON /STAI/ NSTA, NPT(MAXSTA), NRD(MAXSTA), ICLS(MAXSTA),
+     1              LASTT(MAXSTA), NEXC(MAXSTA)
+      COMMON /STAR/ DATUM(MAXSTA), SCALE(MAXSTA),
+     1              RTAB(2,MAXPT,MAXSTA), QMAX(MAXSTA), QMIN(MAXSTA),
+     2              QLAST(MAXSTA), VOL(MAXSTA), AVG(MAXSTA)
+      COMMON /STAD/ DSUM(MAXSTA), DWT(MAXSTA)
+      COMMON /CTL/ QREF, STEP, IBASE, NORPH, NSKIP, NREJ, NNOR, LEFT,
+     1             NHIST(6), NGAP, ISQ
+C
+C     B = BAD READING, E = ESTIMATED (HALF WEIGHT)
+C
+      IF (QFLAG .EQ. 'B') THEN
+         NREJ = NREJ + 1
+         RETURN
+      END IF
+      IF (NPT(K) .LT. 2) THEN
+         NNOR = NNOR + 1
+         RETURN
+      END IF
+      W = 1.0
+      IF (QFLAG .EQ. 'E') W = 0.5
+      HC = (STG + DATUM(K))*SCALE(K)
+      Q = RATING (RTAB(1,1,K), NPT(K), HC)
+      Q = SMOOTH (Q)
+C
+C     TIME IN MINUTES FROM THE RUN BASE, VOLUME BY WHOLE HOURS
+C
+      IT = (IDAY - 1)*1440 + IMIN - IBASE
+      IF (NRD(K) .EQ. 0) GO TO 10
+      IDT = IT - LASTT(K)
+      IHRS = IDT/60
+      LEFT = LEFT + MOD(IDT, 60)
+      NGAP = NGAP + 1
+      ISQ = ISQ + IDT*IDT
+      VOL(K) = VOL(K) + 0.5*(Q + QLAST(K))*IHRS*0.0036
+      IF (Q .GT. QMAX(K)) THEN
+         QMAX(K) = Q
+         MAXT(K) = IT
+      END IF
+      IF (Q .LT. QMIN(K)) QMIN(K) = Q
+      GO TO 20
+   10 QMAX(K) = Q
+      QMIN(K) = Q
+      MAXT(K) = IT
+   20 NRD(K) = NRD(K) + 1
+      LASTT(K) = IT
+      QLAST(K) = Q
+      DSUM(K) = DSUM(K) + W*Q
+      DWT(K) = DWT(K) + W
+C
+C     EXCEEDANCE BY STATION CLASS
+C
+      GO TO (30, 40, 50), ICLS(K)
+      GO TO 70
+   30 THR = QREF
+      GO TO 60
+   40 THR = 1.5*QREF
+      GO TO 60
+   50 THR = 2.0*QREF
+   60 IF (Q .GT. THR) NEXC(K) = NEXC(K) + 1
+C
+C     LEVEL COUNT, QUARTERS OF THE REFERENCE DISCHARGE
+C
+   70 RLV = Q/QREF*4.0
+      IF (RLV .GT. 5.0) RLV = 5.0
+      IF (RLV .LT. 0.0) RLV = 0.0
+      LVL = RLV
+      NHIST(LVL+1) = NHIST(LVL+1) + 1
+      RETURN
+      END
+C
+C
+      SUBROUTINE SHSORT (A, IORD, N)
+C
+C     SHELL SORT OF THE INDEX IORD, DESCENDING ON A
+C
+      DIMENSION A(*), IORD(*)
+      IGAP = N/2
+   10 IF (IGAP .LT. 1) RETURN
+      DO 40 I = IGAP + 1, N
+         ITMP = IORD(I)
+         J = I - IGAP
+   20    IF (J .LT. 1) GO TO 30
+         IF (A(IORD(J)) .GE. A(ITMP)) GO TO 30
+         IORD(J+IGAP) = IORD(J)
+         J = J - IGAP
+         GO TO 20
+   30    IORD(J+IGAP) = ITMP
+   40 CONTINUE
+      IGAP = IGAP/2
+      GO TO 10
+      END

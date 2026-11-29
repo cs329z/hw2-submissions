@@ -1,0 +1,2657 @@
+This is mini-swe-agent version 2.4.6.
+Check the v2 migration guide at https://klieret.short.gy/mini-v2-migration
+Loading global config from '/root/.config/mini-swe-agent/.env'
+Warning: Input is not a terminal (fd=0).
+Building agent config from specs: 
+['/root/.local/share/uv/tools/mini-swe-agent/lib/python3.12/site-packages/minisw
+eagent/config/mini.yaml']
+
+System:
+You are a helpful assistant that can interact with a computer.
+
+User:
+Please solve this issue: # Fix the monthly revenue report
+
+Finance uses the Python pipeline in `/app/ledger` to turn exports from Payflow,
+our payment processor, into a monthly revenue report:
+
+```
+cd /app && python -m ledger --events <events.jsonl> --rates <rates.csv> --output
+<report.json>
+```
+
+Accounting reconciled the March 2026 export by hand, and our report doesn't
+match theirs. The export, the FX rates file, and accounting's report are in
+`/app/data/2026-03/`. Accounting's report is what the pipeline should have
+produced for those inputs. The unit tests in `/app/tests` all pass, so they
+haven't caught the problem.
+
+`/app/SPEC.md` defines how the report must be computed. Payflow's
+documentation for its events is in `/app/docs/`. Fix the pipeline so it
+follows the spec for **any** valid export and rates file, not just March's.
+When you're done, it will be run on other exports, including other months and
+a full quarter. Those exports exercise every rule in the spec, including
+situations that don't occur in the March sample.
+
+Keep the command-line interface and the output format unchanged.
+
+
+You can execute bash commands and edit files to implement the necessary changes.
+
+## Recommended Workflow
+
+This workflow should be done step-by-step so that you can iterate on your 
+changes and any possible problems.
+
+1. Analyze the codebase by finding and reading relevant files
+2. Create a script to reproduce the issue
+3. Edit the source code to resolve the issue
+4. Verify your fix works by running your script again
+5. Test edge cases to ensure your fix is robust
+6. Submit your changes and finish your work by issuing the following command: 
+`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+   Do not combine it with any other command. <important>After this command, you 
+cannot continue working on this task.</important>
+
+## Command Execution Rules
+
+You are operating in an environment where
+
+1. You issue at least one command
+2. The system executes the command(s) in a subshell
+3. You see the result(s)
+4. You write your next command(s)
+
+Each response should include:
+
+1. **Reasoning text** where you explain your analysis and plan
+2. At least one tool call with your command
+
+**CRITICAL REQUIREMENTS:**
+
+- Your response SHOULD include reasoning text explaining what you're doing
+- Your response MUST include AT LEAST ONE bash tool call
+- Directory or environment variable changes are not persistent. Every action is 
+executed in a new subshell.
+- However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd 
+/path/to/working/dir && ...` or write/load environment variables from files
+- Submit your changes and finish your work by issuing the following command: 
+`echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+  Do not combine it with any other command. <important>After this command, you 
+cannot continue working on this task.</important>
+
+Example of a CORRECT response:
+<example_response>
+I need to understand the structure of the repository first. Let me check what 
+files are in the current directory to get a better understanding of the 
+codebase.
+
+[Makes bash tool call with {"command": "ls -la"} as arguments]
+</example_response>
+
+<system_information>
+Linux 7.0.14-linuxkit #1 SMP PREEMPT Fri Oct 30 13:45:20 UTC 2026 aarch64
+</system_information>
+
+## Useful command examples
+
+### Create a new file:
+
+```bash
+cat <<'EOF' > newfile.py
+import numpy as np
+hello = "world"
+print(hello)
+EOF
+```
+
+### Edit files with sed:```bash
+# Replace all occurrences
+sed -i 's/old_string/new_string/g' filename.py
+
+# Replace only first occurrence
+sed -i 's/old_string/new_string/' filename.py
+
+# Replace first occurrence on line 1
+sed -i '1s/old_string/new_string/' filename.py
+
+# Replace all occurrences in lines 1-10
+sed -i '1,10s/old_string/new_string/g' filename.py
+```
+
+### View file content:
+
+```bash
+# View specific lines with numbers
+nl -ba filename.py | sed -n '10,20p'
+```
+
+### Any other command you want to run
+
+```bash
+anything
+```
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 1, $0.00):
+```
+ls -la /app
+```
+
+Tool:
+<returncode>
+0
+<output>
+total 28
+drwxr-xr-x 1 root root 4096 Nov 24 02:04 .
+drwxr-xr-x 1 root root 4096 Nov 24 05:40 ..
+-rw-r--r-- 1 root root 3183 Nov 24 02:00 SPEC.md
+drwxr-xr-x 3 root root 4096 Nov 24 00:57 data
+drwxr-xr-x 2 root root 4096 Nov 24 02:00 docs
+drwxr-xr-x 2 root root 4096 Nov 24 02:04 ledger
+drwxr-xr-x 2 root root 4096 Nov 24 02:04 tests
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 2, $0.00):
+```
+cat /app/SPEC.md
+```
+
+Tool:
+<returncode>
+0
+<output>
+# Monthly revenue report: specification
+
+This document defines what `python -m ledger` must produce. Where the code and
+this document disagree, the code is wrong. Payflow, our payment processor,
+documents the meaning of every field of its events in
+`docs/payflow-events.md`.
+
+## Inputs
+
+- `--events`: a Payflow event export, in JSON Lines format. It can cover any
+  span of time, and refunds and disputes in it can belong to charges from
+  earlier exports.
+- `--rates`: a CSV file with the header `date,currency,usd_per_unit`.
+  `usd_per_unit` is the number of US dollars that one unit (major unit) of
+  `currency` is worth on `date`. Currency codes are uppercase. Rates are
+  published on business days only, so weekends and holidays have no rows.
+  There are no rows for USD.
+
+We take payments in USD, EUR, GBP, CAD, JPY and KWD.
+
+## Rules
+
+1. **Which events count.** Count only live-mode events, and count each event
+   once. Only four event types affect the report:
+   - `charge.succeeded` is a **charge** of the charge's `amount`.
+   - `charge.refunded` is a **refund** of the amount refunded by *that event*.
+   - `charge.dispute.funds_withdrawn` is a **dispute withdrawal** of the
+     dispute's `amount`.
+   - `charge.dispute.funds_reinstated` is a **dispute reinstatement** of the
+     dispute's `amount`.
+
+   Ignore every other event type.
+2. **Amounts.** Convert each amount from the currency's minor unit to major
+   units, as described in Payflow's docs.
+3. **Reporting month.** Each counted event belongs to the UTC calendar month
+   (`YYYY-MM`) of the event's `created` time.
+4. **Currency conversion.** Convert each counted event to USD by multiplying
+   its major-unit amount by `usd_per_unit` for a particular date:
+   - for charges and dispute events, the UTC date of the event's `created` time;
+   - for refunds, the UTC date on which the **refunded charge** was created,
+     so that a full refund reverses its charge exactly in USD.
+
+   If the rates file has no rate for that date, use the rate from the most
+   recent earlier date that has one. USD amounts are already in USD.
+5. **Rounding.** Round each counted event's USD value to whole cents, rounding
+   halves up: `6.725` becomes `6.73`, and `6.7249` becomes `6.72`. Monthly
+   totals are the exact sums of these rounded values.
+6. **Totals.** For each reporting month:
+   - `gross_usd` is the sum of its charges.
+   - `refunds_usd` is the sum of its refunds.
+   - `disputes_usd` is its dispute withdrawals minus its dispute
+     reinstatements. It is negative in a month where more was reinstated
+     than withdrawn.
+   - `net_usd` is `gross_usd - refunds_usd - disputes_usd`.
+   - `charge_count` and `refund_count` are the numbers of charges and refunds.
+
+## Output (`--output`)
+
+A JSON object with one key for each reporting month that has at least one
+counted event. For example:
+
+```json
+{
+  "2026-03": {
+    "charge_count": 2,
+    "disputes_usd": "0.00",
+    "gross_usd": "31.70",
+    "net_usd": "21.70",
+    "refund_count": 1,
+    "refunds_usd": "10.00"
+  }
+}
+```
+
+Each month's object has exactly these six keys. Money values are strings with
+exactly two decimal places, and counts are integers.
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 3, $0.00):
+```
+cat /app/docs/payflow-events.md
+```
+
+Tool:
+<returncode>
+0
+<output>
+# Payflow API reference: events and webhooks
+
+Payflow notifies your account about activity by sending **events**. You can
+receive them as webhooks or download them as an export. An export is a JSON
+Lines file with one event object per line.
+
+- [The event object](#the-event-object)
+- [Event types](#event-types)
+- [The charge object](#the-charge-object)
+- [The dispute object](#the-dispute-object)
+- [The payout object](#the-payout-object)
+- [Currencies and amounts](#currencies-and-amounts)
+- [Delivery behavior](#delivery-behavior)
+- [Test mode](#test-mode)
+
+---
+
+## The event object
+
+```json
+{
+  "id": "evt_4f1c9e0a7b2d4c6e8f0a1b2c",
+  "object": "event",
+  "type": "charge.refunded",
+  "created": 1773331200,
+  "livemode": true,
+  "api_version": "2026-01-15",
+  "data": {
+    "object": { "id": "ch_7d2e41b09c", "object": "charge", "...": "..." },
+    "previous_attributes": { "amount_refunded": 500, "refunded": false }
+  }
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Unique identifier for the event. |
+| `object` | string | Always `"event"`. |
+| `type` | string | What happened. See [Event types](#event-types). |
+| `created` | integer | When the event occurred, in Unix seconds (UTC). |
+| `livemode` | boolean | `true` for live-mode events, `false` for test-mode 
+events. See [Test mode](#test-mode). |
+| `api_version` | string | API version used to render `data`. |
+| `data.object` | object | A snapshot of the affected resource (a charge, 
+dispute, payout, ...) **as it is after the event**. |
+| `data.previous_attributes` | object | Only on `*.updated` and 
+`charge.refunded` events. Holds the values that the event changed, as they were 
+**before** the event. Attributes that didn't change are omitted. |
+
+## Event types
+
+| Type | `data.object` | Sent when |
+|---|---|---|
+| `customer.created` | customer | A customer is created. |
+| `customer.updated` | customer | A customer's details change. |
+| `charge.succeeded` | charge | A charge is successfully created and the funds 
+are captured. |
+| `charge.failed` | charge | A charge attempt fails. No money moves. |
+| `charge.updated` | charge | A charge's description or metadata changes. No 
+money moves. |
+| `charge.refunded` | charge | A charge is refunded, fully or **partially**. A 
+charge can be partially refunded several times, and each refund sends its own 
+`charge.refunded` event. |
+| `charge.dispute.created` | dispute | A customer disputes a charge with their 
+bank. No money moves yet. |
+| `charge.dispute.funds_withdrawn` | dispute | The disputed amount is withdrawn 
+from your balance while the dispute is open. |
+| `charge.dispute.funds_reinstated` | dispute | You won the dispute, and the 
+withdrawn amount is returned to your balance. |
+| `charge.dispute.closed` | dispute | The dispute is closed (`status` is `won` 
+or `lost`). No money moves. If the dispute is lost, the withdrawn funds stay 
+withdrawn. |
+| `payout.paid` | payout | Funds are sent from your Payflow balance to your bank
+account. |
+
+## The charge object
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Unique identifier for the charge, such as `ch_7d2e41b09c`. |
+| `object` | string | Always `"charge"`. |
+| `amount` | integer | Amount charged, in the currency's minor unit. See 
+[Currencies and amounts](#currencies-and-amounts). |
+| `amount_refunded` | integer | **Total** amount refunded on this charge so far,
+in the currency's minor unit. It starts at `0` and grows with each partial 
+refund. |
+| `refunded` | boolean | `true` once the charge has been refunded in full. |
+| `currency` | string | Three-letter ISO currency code, in **lowercase**. |
+| `customer` | string | ID of the customer that was charged. |
+| `created` | integer | When the charge was created, in Unix seconds (UTC). In a
+`charge.refunded` or `charge.updated` event, this is still the original charge 
+time, not the event time. |
+| `status` | string | `succeeded`, `pending`, or `failed`. |
+| `description` | string | Free-text description. |
+| `metadata` | object | Key-value pairs that you set. |
+| `payment_method_details` | object | Card brand and last four digits, for 
+display. |
+
+Example `charge.refunded` event for a second partial refund. The charge was
+for 20.00 EUR. It was partially refunded 5.00 EUR earlier, and this event is
+a further 7.50 EUR refund:
+
+```json
+{
+  "id": "evt_9a8b7c6d5e4f3a2b1c0d9e8f",
+  "object": "event",
+  "type": "charge.refunded",
+  "created": 1773936000,
+  "livemode": true,
+  "api_version": "2026-01-15",
+  "data": {
+    "object": {
+      "id": "ch_7d2e41b09c", "object": "charge", "amount": 2000,
+      "amount_refunded": 1250, "refunded": false, "currency": "eur",
+      "customer": "cus_51ab9f", "created": 1773331200, "status": "succeeded"
+    },
+    "previous_attributes": { "amount_refunded": 500 }
+  }
+}
+```
+
+## The dispute object
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Unique identifier for the dispute, such as `dp_0c4e9a71f2`. |
+| `object` | string | Always `"dispute"`. |
+| `amount` | integer | Disputed amount, in the currency's minor unit. This is 
+the amount withdrawn, and the amount reinstated if you win. |
+| `currency` | string | Three-letter ISO currency code, in lowercase. |
+| `charge` | string | ID of the disputed charge. |
+| `reason` | string | Reason the customer gave, such as `fraudulent` or 
+`product_not_received`. |
+| `status` | string | `needs_response`, `under_review`, `won`, or `lost`. |
+| `created` | integer | When the dispute was opened, in Unix seconds (UTC). |
+
+A dispute's funds are withdrawn at most once and reinstated at most once.
+The withdrawal and the reinstatement can happen weeks apart, so they may
+fall in different months or different exports.
+
+## The payout object
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Unique identifier for the payout, such as `po_1e2d3c4b5a`. |
+| `amount` | integer | Amount paid out, in the currency's minor unit. |
+| `currency` | string | Three-letter ISO currency code, in lowercase. |
+| `arrival_date` | integer | Expected arrival in your bank account, in Unix 
+seconds (UTC). |
+
+A payout moves money you already earned to your bank. It is not revenue.
+
+## Currencies and amounts
+
+All amounts are **integers in the currency's minor unit**. For example, `1999`
+in `usd` is 19.99 US dollars. To get the amount in major units, divide by
+10 to the power of the currency's exponent:
+
+| Currency | Exponent | Example amount | Means |
+|---|---|---|---|
+| `usd`, `eur`, `gbp`, `cad`, `aud`, `chf` | 2 | `1999` | 19.99 |
+| `jpy`, `krw` | 0 | `1500` | 1500 |
+| `kwd`, `bhd`, `omr` | 3 | `12500` | 12.500 |
+
+## Delivery behavior
+
+- **At least once.** Payflow retries a webhook until your endpoint
+  acknowledges it, so the same event can arrive, or appear in an export, more
+  than once. Every copy has the same event `id`. Process each event `id` once.
+- **No ordering guarantee.** Events aren't guaranteed to arrive in the order
+  they occurred, and exports aren't sorted. Use `created` if you need the
+  order of events.
+- **Many events per object.** A single charge typically appears in several
+  events, such as `charge.succeeded`, then `charge.updated`, then one or more
+  `charge.refunded`. Each of these events has its own `id`.
+
+## Test mode
+
+Test-mode activity uses test cards and moves no real money. It is delivered
+to the same endpoint and included in the same exports as live activity, with
+`"livemode": false`.
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 4, $0.00):
+```
+ls -la /app/ledger && cat /app/ledger/__main__.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+total 32
+drwxr-xr-x 2 root root 4096 Nov 24 02:04 .
+drwxr-xr-x 1 root root 4096 Nov 24 02:04 ..
+-rw-r--r-- 1 root root   65 Nov 24 02:01 __init__.py
+-rw-r--r-- 1 root root  885 Nov 24 02:01 __main__.py
+-rw-r--r-- 1 root root  775 Nov 24 02:01 events.py
+-rw-r--r-- 1 root root 1139 Nov 24 02:01 fx.py
+-rw-r--r-- 1 root root  420 Nov 24 02:01 money.py
+-rw-r--r-- 1 root root 1984 Nov 24 02:01 report.py
+"""Command-line entry point.
+
+    python -m ledger --events events.jsonl --rates rates.csv --output 
+report.json
+"""
+
+import argparse
+
+from .events import load_events, revenue_events
+from .fx import RateTable, load_rates
+from .report import build_report, write_report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Build the monthly revenue 
+report.")
+    parser.add_argument("--events", required=True, help="Payflow event export 
+(JSON Lines)")
+    parser.add_argument("--rates", required=True, help="daily FX rates (CSV)")
+    parser.add_argument("--output", required=True, help="where to write the 
+report (JSON)")
+    args = parser.parse_args(argv)
+
+    events = revenue_events(load_events(args.events))
+    rate_table = RateTable(load_rates(args.rates))
+    write_report(build_report(events, rate_table), args.output)
+
+
+if __name__ == "__main__":
+    main()
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 5, $0.00):
+```
+for f in /app/ledger/*.py; do echo "=== $f ==="; cat "$f"; done
+```
+
+Tool:
+<returncode>
+0
+<output>
+=== /app/ledger/__init__.py ===
+"""Monthly revenue report pipeline for Payflow event exports."""
+=== /app/ledger/__main__.py ===
+"""Command-line entry point.
+
+    python -m ledger --events events.jsonl --rates rates.csv --output 
+report.json
+"""
+
+import argparse
+
+from .events import load_events, revenue_events
+from .fx import RateTable, load_rates
+from .report import build_report, write_report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Build the monthly revenue 
+report.")
+    parser.add_argument("--events", required=True, help="Payflow event export 
+(JSON Lines)")
+    parser.add_argument("--rates", required=True, help="daily FX rates (CSV)")
+    parser.add_argument("--output", required=True, help="where to write the 
+report (JSON)")
+    args = parser.parse_args(argv)
+
+    events = revenue_events(load_events(args.events))
+    rate_table = RateTable(load_rates(args.rates))
+    write_report(build_report(events, rate_table), args.output)
+
+
+if __name__ == "__main__":
+    main()
+=== /app/ledger/events.py ===
+"""Read Payflow event exports and pick out the events that move revenue."""
+
+import json
+
+REVENUE_TYPES = {
+    "charge.succeeded",
+    "charge.refunded",
+    "charge.dispute.funds_withdrawn",
+}
+
+
+def load_events(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def revenue_events(events):
+    """The events that affect the report, each once, in export order."""
+    seen = set()
+    selected = []
+    for event in events:
+        # Payflow retries webhook deliveries, so an event can appear twice.
+        key = (event["type"], event["data"]["object"]["id"])
+        if key in seen:
+            continue
+        seen.add(key)
+        if event["type"] in REVENUE_TYPES:
+            selected.append(event)
+    return selected
+=== /app/ledger/fx.py ===
+"""Daily FX rates and conversion to USD."""
+
+import bisect
+import csv
+from datetime import date
+from decimal import Decimal
+
+
+def load_rates(path):
+    """Return {currency: [(date, usd_per_unit), ...]} sorted by date, lowercase 
+codes."""
+    rates = {}
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            day = date.fromisoformat(row["date"])
+            rates.setdefault(row["currency"].lower(), []).append(
+                (day, Decimal(row["usd_per_unit"]))
+            )
+    for series in rates.values():
+        series.sort()
+    return rates
+
+
+class RateTable:
+    def __init__(self, rates):
+        self._dates = {c: [d for d, _ in series] for c, series in rates.items()}
+        self._values = {c: [v for _, v in series] for c, series in 
+rates.items()}
+
+    def usd_per_unit(self, currency, on_date):
+        """USD per major unit of `currency` on `on_date`."""
+        if currency == "usd":
+            return Decimal(1)
+        dates = self._dates[currency]
+        i = bisect.bisect_left(dates, on_date)
+        if i == len(dates):
+            i -= 1
+        return self._values[currency][i]
+=== /app/ledger/money.py ===
+"""Payflow amounts and USD cents."""
+
+from decimal import Decimal
+
+CENT = Decimal("0.01")
+
+
+def to_major_units(amount, currency):
+    """Convert a Payflow amount (an integer in minor units) to major units."""
+    if currency == "jpy":  # yen has no minor unit
+        return Decimal(amount)
+    return Decimal(amount) / 100
+
+
+def to_cents(usd):
+    """Round a USD amount to whole cents."""
+    return usd.quantize(CENT)
+=== /app/ledger/report.py ===
+"""Aggregate revenue events into the monthly report."""
+
+import json
+from datetime import datetime, timezone
+
+from .money import to_cents, to_major_units
+
+
+def build_report(events, rate_table):
+    """Return {"YYYY-MM": {...}} with USD totals for each reporting month."""
+    months = {}
+    for event in events:
+        obj = event["data"]["object"]
+        when = _utc(event["created"])
+        totals = months.setdefault(when.strftime("%Y-%m"), _empty_totals())
+
+        def usd(amount, on_date):
+            major = to_major_units(amount, obj["currency"])
+            return to_cents(major * rate_table.usd_per_unit(obj["currency"], 
+on_date))
+
+        kind = event["type"]
+        if kind == "charge.succeeded":
+            totals["gross"] += usd(obj["amount"], when.date())
+            totals["charge_count"] += 1
+        elif kind == "charge.refunded":
+            refunded = obj["amount_refunded"]
+            rate_date = when.date()  # the rate on the day the money moved
+            totals["refunds"] += usd(refunded, rate_date)
+            totals["refund_count"] += 1
+        elif kind == "charge.dispute.funds_withdrawn":
+            totals["disputes"] += usd(obj["amount"], when.date())
+
+    return {
+        month: {
+            "gross_usd": _fmt(t["gross"]),
+            "refunds_usd": _fmt(t["refunds"]),
+            "disputes_usd": _fmt(t["disputes"]),
+            "net_usd": _fmt(t["gross"] - t["refunds"] - t["disputes"]),
+            "charge_count": t["charge_count"],
+            "refund_count": t["refund_count"],
+        }
+        for month, t in sorted(months.items())
+    }
+
+
+def write_report(report, path):
+    with open(path, "w") as f:
+        json.dump(report, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+
+def _utc(timestamp):
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+
+
+def _empty_totals():
+    return {"gross": 0, "refunds": 0, "disputes": 0, "charge_count": 0, 
+"refund_count": 0}
+
+
+def _fmt(value):
+    return f"{value:.2f}"
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 6, $0.00):
+```
+ls -la /app/tests && for f in /app/tests/*.py; do echo "=== $f ==="; cat "$f"; 
+done
+```
+
+Tool:
+<returncode>
+0
+<output>
+total 12
+drwxr-xr-x 2 root root 4096 Nov 24 02:04 .
+drwxr-xr-x 1 root root 4096 Nov 24 02:04 ..
+-rw-r--r-- 1 root root    0 Nov 24 00:55 __init__.py
+-rw-r--r-- 1 root root 3987 Nov 24 02:01 test_ledger.py
+=== /app/tests/__init__.py ===
+=== /app/tests/test_ledger.py ===
+"""Unit tests for the revenue pipeline. Run from /app with: python -m 
+unittest"""
+
+import json
+import tempfile
+import unittest
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+from ledger.events import load_events, revenue_events
+from ledger.fx import RateTable, load_rates
+from ledger.money import to_major_units
+from ledger.report import build_report
+
+MAR_10 = 1773144000  # 2026-03-10T12:00:00Z
+MAR_12 = 1773316800  # 2026-03-12T12:00:00Z
+
+
+def charge_event(event_id, charge_id, amount, currency="usd", created=MAR_10):
+    charge = {"id": charge_id, "object": "charge", "amount": amount, 
+"amount_refunded": 0,
+              "refunded": False, "currency": currency, "customer": "cus_1", 
+"created": created,
+              "status": "succeeded"}
+    return {"id": event_id, "object": "event", "type": "charge.succeeded", 
+"created": created,
+            "livemode": True, "data": {"object": charge}}
+
+
+def refund_event(event_id, charge_id, amount, refunded_before, refunded_after, 
+created):
+    charge = {"id": charge_id, "object": "charge", "amount": amount,
+              "amount_refunded": refunded_after, "refunded": refunded_after == 
+amount,
+              "currency": "usd", "customer": "cus_1", "created": MAR_10, 
+"status": "succeeded"}
+    return {"id": event_id, "object": "event", "type": "charge.refunded", 
+"created": created,
+            "livemode": True, "data": {"object": charge,
+                                       "previous_attributes": 
+{"amount_refunded": refunded_before}}}
+
+
+class PipelineTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write_events(self, events):
+        path = self.tmp / "events.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        return path
+
+
+class EventTests(PipelineTestCase):
+    def test_drops_redelivered_event(self):
+        event = charge_event("evt_1", "ch_1", 1999)
+        path = self.write_events([event, event])
+        self.assertEqual(len(revenue_events(load_events(path))), 1)
+
+    def test_ignores_non_revenue_events(self):
+        payout = {"id": "evt_2", "object": "event", "type": "payout.paid", 
+"created": MAR_10,
+                  "livemode": True, "data": {"object": {"id": "po_1", "amount": 
+50000,
+                                                        "currency": "usd"}}}
+        path = self.write_events([charge_event("evt_1", "ch_1", 1999), payout])
+        self.assertEqual([e["id"] for e in revenue_events(load_events(path))], 
+["evt_1"])
+
+
+class MoneyTests(unittest.TestCase):
+    def test_minor_units(self):
+        self.assertEqual(to_major_units(1999, "usd"), Decimal("19.99"))
+        self.assertEqual(to_major_units(1500, "jpy"), Decimal("1500"))
+
+
+class FxTests(PipelineTestCase):
+    def test_rate_on_published_date(self):
+        path = self.tmp / "rates.csv"
+        path.write_text("date,currency,usd_per_unit\n2026-03-09,EUR,1.0812\n2026
+-03-10,EUR,1.0820\n")
+        table = RateTable(load_rates(path))
+        self.assertEqual(table.usd_per_unit("eur", date(2026, 3, 10)), 
+Decimal("1.0820"))
+        self.assertEqual(table.usd_per_unit("usd", date(2026, 3, 14)), 
+Decimal("1"))
+
+
+class ReportTests(PipelineTestCase):
+    def test_usd_month_totals(self):
+        events = [
+            charge_event("evt_1", "ch_1", 1000),
+            charge_event("evt_2", "ch_2", 550),
+            refund_event("evt_3", "ch_2", 550, 0, 550, MAR_12),
+        ]
+        rates = self.tmp / "rates.csv"
+        rates.write_text("date,currency,usd_per_unit\n")
+        report = build_report(revenue_events(events), 
+RateTable(load_rates(rates)))
+        self.assertEqual(report, {"2026-03": {
+            "gross_usd": "15.50", "refunds_usd": "5.50", "disputes_usd": "0.00",
+            "net_usd": "10.00", "charge_count": 2, "refund_count": 1,
+        }})
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 7, $0.00):
+```
+ls -la /app/data/2026-03 && cat /app/data/2026-03/report.json
+```
+
+Tool:
+<returncode>
+1
+<output>
+total 72
+drwxr-xr-x 2 root root  4096 Nov 24 02:04 .
+drwxr-xr-x 3 root root  4096 Nov 24 00:57 ..
+-rw-r--r-- 1 root root 50559 Nov 24 02:04 events.jsonl
+-rw-r--r-- 1 root root   181 Nov 24 02:04 expected_report.json
+-rw-r--r-- 1 root root  6971 Nov 24 02:04 rates.csv
+cat: /app/data/2026-03/report.json: No such file or directory
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 8, $0.00):
+```
+cat /app/data/2026-03/expected_report.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+{
+  "2026-03": {
+    "charge_count": 70,
+    "disputes_usd": "9.99",
+    "gross_usd": "2158.19",
+    "net_usd": "1630.05",
+    "refund_count": 14,
+    "refunds_usd": "518.15"
+  }
+}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 9, $0.00):
+```
+python3 -m unittest
+```
+
+Tool:
+<returncode>
+0
+<output>
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.001s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 10, $0.00):
+```
+python3 -m ledger --events /app/data/2026-03/events.jsonl --rates 
+/app/data/2026-03/rates.csv --output /tmp/actual_report.json && cat 
+/tmp/actual_report.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+{
+  "2026-03": {
+    "charge_count": 74,
+    "disputes_usd": "9.95",
+    "gross_usd": "2384.92",
+    "net_usd": "1664.22",
+    "refund_count": 18,
+    "refunds_usd": "710.75"
+  }
+}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 11, $0.00):
+```
+python3 -c '
+from decimal import Decimal, ROUND_HALF_UP
+
+val = Decimal("6.725")
+print("default quantize:", val.quantize(Decimal("0.01")))
+print("ROUND_HALF_UP:", val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+default quantize: 6.72
+ROUND_HALF_UP: 6.73
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 12, $0.00):
+```
+python3 -c '
+from datetime import date
+from decimal import Decimal
+from ledger.fx import RateTable, load_rates
+
+rates = load_rates("/app/data/2026-03/rates.csv")
+table = RateTable(rates)
+
+# Let us check dates
+eur_dates = table._dates["eur"]
+print("First 5 eur dates:", eur_dates[:5])
+print("Rate on Monday 2026-03-09:", table.usd_per_unit("eur", date(2026, 3, 9)))
+print("Rate on Saturday 2026-03-07:", table.usd_per_unit("eur", date(2026, 3, 
+7)))
+print("Rate on Sunday 2026-03-08:", table.usd_per_unit("eur", date(2026, 3, 8)))
+print("Rate on Friday 2026-03-06:", table.usd_per_unit("eur", date(2026, 3, 6)))
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+First 5 eur dates: [datetime.date(2025, 12, 31), datetime.date(2026, 1, 2), 
+datetime.date(2026, 1, 5), datetime.date(2026, 1, 6), datetime.date(2026, 1, 7)]
+Rate on Monday 2026-03-09: 1.1017
+Rate on Saturday 2026-03-07: 1.1017
+Rate on Sunday 2026-03-08: 1.1017
+Rate on Friday 2026-03-06: 1.0923
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 13, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+from collections import Counter
+
+events = load_events("/app/data/2026-03/events.jsonl")
+print("Total events:", len(events))
+types = Counter(e["type"] for e in events)
+print("Event types:", types)
+livemode = Counter(e["livemode"] for e in events)
+print("Livemode:", livemode)
+test_by_type = Counter((e["type"], e["livemode"]) for e in events)
+print("By type and livemode:", test_by_type)
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+Total events: 117
+Event types: Counter({'charge.succeeded': 76, 'charge.refunded': 19, 
+'customer.created': 8, 'charge.updated': 6, 'payout.paid': 5, 
+'charge.dispute.funds_withdrawn': 1, 'charge.dispute.created': 1, 
+'charge.dispute.closed': 1})
+Livemode: Counter({True: 109, False: 8})
+By type and livemode: Counter({('charge.succeeded', True): 72, 
+('charge.refunded', True): 15, ('customer.created', True): 8, ('charge.updated',
+True): 6, ('payout.paid', True): 5, ('charge.succeeded', False): 4, 
+('charge.refunded', False): 4, ('charge.dispute.funds_withdrawn', True): 1, 
+('charge.dispute.created', True): 1, ('charge.dispute.closed', True): 1})
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 14, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+from collections import Counter
+
+events = load_events("/app/data/2026-03/events.jsonl")
+live_events = [e for e in events if e.get("livemode")]
+
+event_ids = [e["id"] for e in live_events]
+print("Total live events:", len(live_events), "Unique event ids:", 
+len(set(event_ids)))
+
+counts = Counter((e["type"], e["id"]) for e in live_events)
+duplicates = [k for k, v in counts.items() if v > 1]
+print("Duplicate (type, id):", duplicates)
+
+obj_counts = Counter((e["type"], e["data"]["object"]["id"]) for e in 
+live_events)
+dup_objs = [k for k, v in obj_counts.items() if v > 1]
+print("Duplicate (type, object.id):", dup_objs)
+
+for k in dup_objs:
+    matching = [e for e in live_events if e["type"] == k[0] and 
+e["data"]["object"]["id"] == k[1]]
+    print("Matching events for", k)
+    for m in matching:
+        print("   event id:", m["id"], "created:", m["created"], "data:", 
+m["data"])
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+Total live events: 109 Unique event ids: 106
+Duplicate (type, id): [('charge.succeeded', 'evt_61f376fa394f0f3180848bd4'), 
+('charge.refunded', 'evt_721e7d745292f3ab5345d3c8'), ('charge.succeeded', 
+'evt_e60275346421b102acf8a24c')]
+Duplicate (type, object.id): [('charge.succeeded', 'ch_d4d46eecf3'), 
+('charge.refunded', 'ch_275f535962'), ('charge.succeeded', 'ch_d29f8c1cc2')]
+Matching events for ('charge.succeeded', 'ch_d4d46eecf3')
+   event id: evt_61f376fa394f0f3180848bd4 created: 1773500314 data: {'object': 
+{'id': 'ch_d4d46eecf3', 'object': 'charge', 'amount': 2750, 'amount_refunded': 
+0, 'refunded': False, 'currency': 'jpy', 'customer': 'cus_e8a6d4', 'created': 
+1773500314, 'status': 'succeeded', 'description': 'Gift card', 'metadata': {}, 
+'payment_method_details': {'card': {'brand': 'visa', 'last4': '6515'}}}}
+   event id: evt_61f376fa394f0f3180848bd4 created: 1773500314 data: {'object': 
+{'id': 'ch_d4d46eecf3', 'object': 'charge', 'amount': 2750, 'amount_refunded': 
+0, 'refunded': False, 'currency': 'jpy', 'customer': 'cus_e8a6d4', 'created': 
+1773500314, 'status': 'succeeded', 'description': 'Gift card', 'metadata': {}, 
+'payment_method_details': {'card': {'brand': 'visa', 'last4': '6515'}}}}
+Matching events for ('charge.refunded', 'ch_275f535962')
+   event id: evt_721e7d745292f3ab5345d3c8 created: 1773664079 data: {'object': 
+{'id': 'ch_275f535962', 'object': 'charge', 'amount': 6480, 'amount_refunded': 
+3240, 'refunded': False, 'currency': 'jpy', 'customer': 'cus_f54413', 'created':
+1773383279, 'status': 'succeeded', 'description': 'Order', 'metadata': {}, 
+'payment_method_details': {'card': {'brand': 'amex', 'last4': '1083'}}}, 
+'previous_attributes': {'amount_refunded': 0}}
+   event id: evt_721e7d745292f3ab5345d3c8 created: 1773664079 data: {'object': 
+{'id': 'ch_275f535962', 'object': 'charge', 'amount': 6480, 'amount_refunded': 
+3240, 'refunded': False, 'currency': 'jpy', 'customer': 'cus_f54413', 'created':
+1773383279, 'status': 'succeeded', 'description': 'Order', 'metadata': {}, 
+'payment_method_details': {'card': {'brand': 'amex', 'last4': '1083'}}}, 
+'previous_attributes': {'amount_refunded': 0}}
+Matching events for ('charge.succeeded', 'ch_d29f8c1cc2')
+   event id: evt_e60275346421b102acf8a24c created: 1774153275 data: {'object': 
+{'id': 'ch_d29f8c1cc2', 'object': 'charge', 'amount': 7999, 'amount_refunded': 
+0, 'refunded': False, 'currency': 'usd', 'customer': 'cus_2e3236', 'created': 
+1774153275, 'status': 'succeeded', 'description': 'Annual plan', 'metadata': {},
+'payment_method_details': {'card': {'brand': 'mastercard', 'last4': '8834'}}}}
+   event id: evt_e60275346421b102acf8a24c created: 1774153275 data: {'object': 
+{'id': 'ch_d29f8c1cc2', 'object': 'charge', 'amount': 7999, 'amount_refunded': 
+0, 'refunded': False, 'currency': 'usd', 'customer': 'cus_2e3236', 'created': 
+1774153275, 'status': 'succeeded', 'description': 'Annual plan', 'metadata': {},
+'payment_method_details': {'card': {'brand': 'mastercard', 'last4': '8834'}}}}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 15, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+from datetime import datetime, timezone
+
+events = load_events("/app/data/2026-03/events.jsonl")
+for e in events:
+    if not e.get("livemode"): continue
+    created = datetime.fromtimestamp(e["created"], tz=timezone.utc)
+    if created.strftime("%Y-%m") != "2026-03":
+        print("Non-March event:", e["type"], e["id"], created)
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 16, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+from collections import Counter
+
+events = load_events("/app/data/2026-03/events.jsonl")
+seen = set()
+unique_live = []
+for e in events:
+    if not e.get("livemode"):
+        continue
+    if e["id"] in seen:
+        continue
+    seen.add(e["id"])
+    unique_live.append(e)
+
+counts = Counter(e["type"] for e in unique_live)
+print(counts)
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+Counter({'charge.succeeded': 70, 'charge.refunded': 14, 'customer.created': 8, 
+'charge.updated': 6, 'payout.paid': 5, 'charge.dispute.funds_withdrawn': 1, 
+'charge.dispute.created': 1, 'charge.dispute.closed': 1})
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 17, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+
+events = load_events("/app/data/2026-03/events.jsonl")
+for e in events:
+    if e["type"] == "charge.refunded":
+        obj = e["data"]["object"]
+        prev = e["data"].get("previous_attributes", {})
+        curr_ref = obj.get("amount_refunded", 0)
+        prev_ref = prev.get("amount_refunded", 0)
+        this_ref = curr_ref - prev_ref
+        print("Refund event:", e["id"], "curr:", curr_ref, "prev:", prev_ref, 
+"diff:", this_ref, "amount:", obj["amount"])
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+Refund event: evt_a07528b97ea90cba03bde849 curr: 499 prev: 0 diff: 499 amount: 
+499
+Refund event: evt_d43e4e03c248979a565057bf curr: 240 prev: 0 diff: 240 amount: 
+480
+Refund event: evt_48eeebab10e5d8fab64b2cdb curr: 499 prev: 0 diff: 499 amount: 
+999
+Refund event: evt_5b678e43bd002afa78f8081c curr: 1099 prev: 0 diff: 1099 amount:
+2199
+Refund event: evt_8b5f384bde891e68f674b43e curr: 9900 prev: 0 diff: 9900 amount:
+9900
+Refund event: evt_032f2c84b851f4dc252025a3 curr: 5950 prev: 0 diff: 5950 amount:
+11900
+Refund event: evt_2fde9eed5f62f9b2babfd32b curr: 7999 prev: 0 diff: 7999 amount:
+7999
+Refund event: evt_721e7d745292f3ab5345d3c8 curr: 3240 prev: 0 diff: 3240 amount:
+6480
+Refund event: evt_9330521f80e3435f6cf6fbf1 curr: 2900 prev: 0 diff: 2900 amount:
+2900
+Refund event: evt_721e7d745292f3ab5345d3c8 curr: 3240 prev: 0 diff: 3240 amount:
+6480
+Refund event: evt_e699ea39905818ea275112eb curr: 11900 prev: 0 diff: 11900 
+amount: 11900
+Refund event: evt_59fd3eaf678f5ffdf87eca12 curr: 1499 prev: 0 diff: 1499 amount:
+1499
+Refund event: evt_3fab160b264966fa0c4af9f0 curr: 11900 prev: 0 diff: 11900 
+amount: 11900
+Refund event: evt_f70d385931166b7d7d6134e9 curr: 499 prev: 0 diff: 499 amount: 
+499
+Refund event: evt_2fa87736ff9cfa30e0b7c86a curr: 49 prev: 0 diff: 49 amount: 99
+Refund event: evt_d57fd14d9604ab8aab108c4e curr: 374 prev: 0 diff: 374 amount: 
+749
+Refund event: evt_5e52c5ecb59bcd57d207d439 curr: 3999 prev: 0 diff: 3999 amount:
+7999
+Refund event: evt_c2a3642b4eaab9e55227a3ab curr: 1999 prev: 0 diff: 1999 amount:
+1999
+Refund event: evt_65a9e9cad977bbfde41b26a6 curr: 2450 prev: 0 diff: 2450 amount:
+4900
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 18, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+from datetime import datetime, timezone
+
+events = load_events("/app/data/2026-03/events.jsonl")
+for e in events:
+    if e["type"] == "charge.refunded":
+        obj = e["data"]["object"]
+        event_time = datetime.fromtimestamp(e["created"], 
+tz=timezone.utc).date()
+        charge_time = datetime.fromtimestamp(obj["created"], 
+tz=timezone.utc).date()
+        if event_time != charge_time:
+            print(f"Refund {e[\"id\"]}: event date {event_time}, charge date 
+{charge_time}, currency {obj[\"currency\"]}")
+'
+```
+
+Tool:
+<returncode>
+1
+<output>
+  File "<string>", line 12
+    print(f"Refund {e[\"id\"]}: event date {event_time}, charge date 
+{charge_time}, currency {obj[\"currency\"]}")
+                       ^
+SyntaxError: unexpected character after line continuation character
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 19, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+from datetime import datetime, timezone
+
+events = load_events("/app/data/2026-03/events.jsonl")
+for e in events:
+    if e["type"] == "charge.refunded":
+        obj = e["data"]["object"]
+        event_time = datetime.fromtimestamp(e["created"], 
+tz=timezone.utc).date()
+        charge_time = datetime.fromtimestamp(obj["created"], 
+tz=timezone.utc).date()
+        if event_time != charge_time:
+            print("Refund", e["id"], "event date", event_time, "charge date", 
+charge_time, "currency", obj["currency"])
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+Refund evt_d43e4e03c248979a565057bf event date 2026-03-12 charge date 2026-02-15
+currency jpy
+Refund evt_48eeebab10e5d8fab64b2cdb event date 2026-03-09 charge date 2026-03-05
+currency usd
+Refund evt_5b678e43bd002afa78f8081c event date 2026-03-11 charge date 2026-03-01
+currency cad
+Refund evt_8b5f384bde891e68f674b43e event date 2026-03-09 charge date 2026-03-04
+currency gbp
+Refund evt_032f2c84b851f4dc252025a3 event date 2026-03-12 charge date 2026-02-24
+currency eur
+Refund evt_2fde9eed5f62f9b2babfd32b event date 2026-03-16 charge date 2026-03-13
+currency usd
+Refund evt_721e7d745292f3ab5345d3c8 event date 2026-03-16 charge date 2026-03-13
+currency jpy
+Refund evt_9330521f80e3435f6cf6fbf1 event date 2026-03-20 charge date 2026-03-19
+currency cad
+Refund evt_721e7d745292f3ab5345d3c8 event date 2026-03-16 charge date 2026-03-13
+currency jpy
+Refund evt_e699ea39905818ea275112eb event date 2026-03-21 charge date 2026-03-14
+currency eur
+Refund evt_59fd3eaf678f5ffdf87eca12 event date 2026-03-23 charge date 2026-03-21
+currency usd
+Refund evt_3fab160b264966fa0c4af9f0 event date 2026-03-23 charge date 2026-03-18
+currency eur
+Refund evt_f70d385931166b7d7d6134e9 event date 2026-03-24 charge date 2026-03-16
+currency usd
+Refund evt_2fa87736ff9cfa30e0b7c86a event date 2026-03-25 charge date 2026-03-24
+currency usd
+Refund evt_d57fd14d9604ab8aab108c4e event date 2026-03-29 charge date 2026-01-16
+currency gbp
+Refund evt_5e52c5ecb59bcd57d207d439 event date 2026-03-29 charge date 2026-03-23
+currency usd
+Refund evt_c2a3642b4eaab9e55227a3ab event date 2026-03-30 charge date 2026-03-22
+currency usd
+Refund evt_65a9e9cad977bbfde41b26a6 event date 2026-03-31 charge date 2026-03-30
+currency usd
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 20, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+from collections import Counter
+
+events = load_events("/app/data/2026-03/events.jsonl")
+currencies = Counter(e["data"]["object"].get("currency") for e in events if 
+"data" in e and "object" in e["data"])
+print("Currencies:", currencies)
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+Currencies: Counter({'usd': 56, 'eur': 20, 'gbp': 13, 'jpy': 11, 'cad': 9, None:
+8})
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 21, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+from collections import Counter
+
+events = load_events("/app/data/2026-03/events.jsonl")
+disputes = [e for e in events if "dispute" in e["type"]]
+for d in disputes:
+    print(d["id"], d["type"], d["livemode"], d["created"], d["data"]["object"])
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+evt_71afd1d15d633222c77b0cac charge.dispute.funds_withdrawn True 1773598630 
+{'id': 'dp_18eb0a3da8', 'object': 'dispute', 'amount': 899, 'currency': 'eur', 
+'charge': 'ch_a3af2964a6', 'reason': 'fraudulent', 'status': 'needs_response', 
+'created': 1773597550}
+evt_7117a9cac898255756ffdf08 charge.dispute.created True 1773597550 {'id': 
+'dp_18eb0a3da8', 'object': 'dispute', 'amount': 899, 'currency': 'eur', 
+'charge': 'ch_a3af2964a6', 'reason': 'duplicate', 'status': 'needs_response', 
+'created': 1773597550}
+evt_fce2cc02e51f2f44f12ae3e7 charge.dispute.closed True 1774635070 {'id': 
+'dp_18eb0a3da8', 'object': 'dispute', 'amount': 899, 'currency': 'eur', 
+'charge': 'ch_a3af2964a6', 'reason': 'duplicate', 'status': 'lost', 'created': 
+1773597550}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 22, $0.00):
+```
+python3 -c '
+from datetime import date
+from decimal import Decimal
+from ledger.fx import load_rates
+
+rates = load_rates("/app/data/2026-03/rates.csv")
+eur_series = rates["eur"]
+# 1773598630 is 2026-03-15 (Sunday)
+for d, r in eur_series:
+    if d >= date(2026, 3, 12) and d <= date(2026, 3, 17):
+        print(d, r)
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+2026-03-12 1.1099
+2026-03-13 1.1114
+2026-03-16 1.1071
+2026-03-17 1.1061
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 23, $0.00):
+```
+python3 -c '
+import json
+from datetime import datetime, timezone, date
+from decimal import Decimal, ROUND_HALF_UP
+
+CENT = Decimal("0.01")
+
+def to_major_units(amount, currency):
+    if currency in ("jpy", "krw"):
+        return Decimal(amount)
+    elif currency in ("kwd", "bhd", "omr"):
+        return Decimal(amount) / 1000
+    return Decimal(amount) / 100
+
+def to_cents(usd):
+    return usd.quantize(CENT, rounding=ROUND_HALF_UP)
+
+from ledger.fx import RateTable, load_rates
+
+# Lets implement correct RateTable
+class FixedRateTable:
+    def __init__(self, rates):
+        self._dates = {c: [d for d, _ in series] for c, series in rates.items()}
+        self._values = {c: [v for _, v in series] for c, series in 
+rates.items()}
+
+    def usd_per_unit(self, currency, on_date):
+        if currency == "usd":
+            return Decimal(1)
+        import bisect
+        dates = self._dates[currency]
+        i = bisect.bisect_right(dates, on_date) - 1
+        if i < 0:
+            raise ValueError(f"No rate on or before {on_date} for {currency}")
+        return self._values[currency][i]
+
+rates = load_rates("/app/data/2026-03/rates.csv")
+table = FixedRateTable(rates)
+
+with open("/app/data/2026-03/events.jsonl") as f:
+    events = [json.loads(line) for line in f if line.strip()]
+
+seen = set()
+unique_events = []
+for e in events:
+    if not e.get("livemode"):
+        continue
+    if e["id"] in seen:
+        continue
+    seen.add(e["id"])
+    unique_events.append(e)
+
+REVENUE_TYPES = {
+    "charge.succeeded",
+    "charge.refunded",
+    "charge.dispute.funds_withdrawn",
+    "charge.dispute.funds_reinstated",
+}
+
+months = {}
+for event in unique_events:
+    if event["type"] not in REVENUE_TYPES:
+        continue
+    obj = event["data"]["object"]
+    when = datetime.fromtimestamp(event["created"], tz=timezone.utc)
+    month_key = when.strftime("%Y-%m")
+    if month_key not in months:
+        months[month_key] = {"gross": Decimal(0), "refunds": Decimal(0), 
+"disputes": Decimal(0), "charge_count": 0, "refund_count": 0}
+    totals = months[month_key]
+
+    def usd(amount, on_date):
+        major = to_major_units(amount, obj["currency"])
+        return to_cents(major * table.usd_per_unit(obj["currency"], on_date))
+
+    kind = event["type"]
+    if kind == "charge.succeeded":
+        totals["gross"] += usd(obj["amount"], when.date())
+        totals["charge_count"] += 1
+    elif kind == "charge.refunded":
+        prev = event["data"].get("previous_attributes", {})
+        refunded = obj["amount_refunded"] - prev.get("amount_refunded", 0)
+        charge_when = datetime.fromtimestamp(obj["created"], tz=timezone.utc)
+        totals["refunds"] += usd(refunded, charge_when.date())
+        totals["refund_count"] += 1
+    elif kind == "charge.dispute.funds_withdrawn":
+        totals["disputes"] += usd(obj["amount"], when.date())
+    elif kind == "charge.dispute.funds_reinstated":
+        totals["disputes"] -= usd(obj["amount"], when.date())
+
+result = {
+    month: {
+        "charge_count": t["charge_count"],
+        "disputes_usd": f"{t[\"disputes\"]:.2f}",
+        "gross_usd": f"{t[\"gross\"]:.2f}",
+        "net_usd": f"{(t[\"gross\"] - t[\"refunds\"] - t[\"disputes\"]):.2f}",
+        "refund_count": t["refund_count"],
+        "refunds_usd": f"{t[\"refunds\"]:.2f}",
+    }
+    for month, t in sorted(months.items())
+}
+
+print("PROTOTYPE RESULT:")
+print(json.dumps(result, indent=2, sort_keys=True))
+
+with open("/app/data/2026-03/expected_report.json") as f:
+    expected = json.load(f)
+
+print("MATCH?", result == expected)
+if result != expected:
+    print("EXPECTED:")
+    print(json.dumps(expected, indent=2, sort_keys=True))
+'
+```
+
+Tool:
+<returncode>
+1
+<output>
+  File "<string>", line 92
+    "disputes_usd": f"{t[\"disputes\"]:.2f}",
+                          ^
+SyntaxError: unexpected character after line continuation character
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 24, $0.00):
+```
+python3 -c '
+import json
+from datetime import datetime, timezone, date
+from decimal import Decimal, ROUND_HALF_UP
+
+CENT = Decimal("0.01")
+
+def to_major_units(amount, currency):
+    if currency in ("jpy", "krw"):
+        return Decimal(amount)
+    elif currency in ("kwd", "bhd", "omr"):
+        return Decimal(amount) / 1000
+    return Decimal(amount) / 100
+
+def to_cents(usd):
+    return usd.quantize(CENT, rounding=ROUND_HALF_UP)
+
+from ledger.fx import RateTable, load_rates
+
+class FixedRateTable:
+    def __init__(self, rates):
+        self._dates = {c: [d for d, _ in series] for c, series in rates.items()}
+        self._values = {c: [v for _, v in series] for c, series in 
+rates.items()}
+
+    def usd_per_unit(self, currency, on_date):
+        if currency == "usd":
+            return Decimal(1)
+        import bisect
+        dates = self._dates[currency]
+        i = bisect.bisect_right(dates, on_date) - 1
+        if i < 0:
+            raise ValueError(f"No rate on or before {on_date} for {currency}")
+        return self._values[currency][i]
+
+rates = load_rates("/app/data/2026-03/rates.csv")
+table = FixedRateTable(rates)
+
+with open("/app/data/2026-03/events.jsonl") as f:
+    events = [json.loads(line) for line in f if line.strip()]
+
+seen = set()
+unique_events = []
+for e in events:
+    if not e.get("livemode"):
+        continue
+    if e["id"] in seen:
+        continue
+    seen.add(e["id"])
+    unique_events.append(e)
+
+REVENUE_TYPES = {
+    "charge.succeeded",
+    "charge.refunded",
+    "charge.dispute.funds_withdrawn",
+    "charge.dispute.funds_reinstated",
+}
+
+months = {}
+for event in unique_events:
+    if event["type"] not in REVENUE_TYPES:
+        continue
+    obj = event["data"]["object"]
+    when = datetime.fromtimestamp(event["created"], tz=timezone.utc)
+    month_key = when.strftime("%Y-%m")
+    if month_key not in months:
+        months[month_key] = {"gross": Decimal(0), "refunds": Decimal(0), 
+"disputes": Decimal(0), "charge_count": 0, "refund_count": 0}
+    totals = months[month_key]
+
+    def usd(amount, on_date):
+        major = to_major_units(amount, obj["currency"])
+        return to_cents(major * table.usd_per_unit(obj["currency"], on_date))
+
+    kind = event["type"]
+    if kind == "charge.succeeded":
+        totals["gross"] += usd(obj["amount"], when.date())
+        totals["charge_count"] += 1
+    elif kind == "charge.refunded":
+        prev = event["data"].get("previous_attributes", {})
+        refunded = obj["amount_refunded"] - prev.get("amount_refunded", 0)
+        charge_when = datetime.fromtimestamp(obj["created"], tz=timezone.utc)
+        totals["refunds"] += usd(refunded, charge_when.date())
+        totals["refund_count"] += 1
+    elif kind == "charge.dispute.funds_withdrawn":
+        totals["disputes"] += usd(obj["amount"], when.date())
+    elif kind == "charge.dispute.funds_reinstated":
+        totals["disputes"] -= usd(obj["amount"], when.date())
+
+def _fmt(val):
+    return f"{val:.2f}"
+
+result = {
+    month: {
+        "charge_count": t["charge_count"],
+        "disputes_usd": _fmt(t["disputes"]),
+        "gross_usd": _fmt(t["gross"]),
+        "net_usd": _fmt(t["gross"] - t["refunds"] - t["disputes"]),
+        "refund_count": t["refund_count"],
+        "refunds_usd": _fmt(t["refunds"]),
+    }
+    for month, t in sorted(months.items())
+}
+
+print("PROTOTYPE RESULT:")
+print(json.dumps(result, indent=2, sort_keys=True))
+
+with open("/app/data/2026-03/expected_report.json") as f:
+    expected = json.load(f)
+
+print("MATCH?", result == expected)
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+PROTOTYPE RESULT:
+{
+  "2026-03": {
+    "charge_count": 70,
+    "disputes_usd": "9.99",
+    "gross_usd": "2158.19",
+    "net_usd": "1630.05",
+    "refund_count": 14,
+    "refunds_usd": "518.15"
+  }
+}
+MATCH? True
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 25, $0.00):
+```
+python3 -c '
+from ledger.events import load_events
+
+events = load_events("/app/data/2026-03/events.jsonl")
+for e in events:
+    if e["type"] == "charge.refunded":
+        prev = e["data"].get("previous_attributes")
+        print(e["id"], prev)
+'
+```
+
+Tool:
+<returncode>
+0
+<output>
+evt_a07528b97ea90cba03bde849 {'amount_refunded': 0, 'refunded': False}
+evt_d43e4e03c248979a565057bf {'amount_refunded': 0}
+evt_48eeebab10e5d8fab64b2cdb {'amount_refunded': 0}
+evt_5b678e43bd002afa78f8081c {'amount_refunded': 0}
+evt_8b5f384bde891e68f674b43e {'amount_refunded': 0, 'refunded': False}
+evt_032f2c84b851f4dc252025a3 {'amount_refunded': 0}
+evt_2fde9eed5f62f9b2babfd32b {'amount_refunded': 0, 'refunded': False}
+evt_721e7d745292f3ab5345d3c8 {'amount_refunded': 0}
+evt_9330521f80e3435f6cf6fbf1 {'amount_refunded': 0, 'refunded': False}
+evt_721e7d745292f3ab5345d3c8 {'amount_refunded': 0}
+evt_e699ea39905818ea275112eb {'amount_refunded': 0, 'refunded': False}
+evt_59fd3eaf678f5ffdf87eca12 {'amount_refunded': 0, 'refunded': False}
+evt_3fab160b264966fa0c4af9f0 {'amount_refunded': 0, 'refunded': False}
+evt_f70d385931166b7d7d6134e9 {'amount_refunded': 0, 'refunded': False}
+evt_2fa87736ff9cfa30e0b7c86a {'amount_refunded': 0}
+evt_d57fd14d9604ab8aab108c4e {'amount_refunded': 0}
+evt_5e52c5ecb59bcd57d207d439 {'amount_refunded': 0}
+evt_c2a3642b4eaab9e55227a3ab {'amount_refunded': 0, 'refunded': False}
+evt_65a9e9cad977bbfde41b26a6 {'amount_refunded': 0}
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 26, $0.00):
+```
+cat << 'EOF' > /app/ledger/events.py
+"""Read Payflow event exports and pick out the events that move revenue."""
+
+import json
+
+REVENUE_TYPES = {
+    "charge.succeeded",
+    "charge.refunded",
+    "charge.dispute.funds_withdrawn",
+    "charge.dispute.funds_reinstated",
+}
+
+
+def load_events(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def revenue_events(events):
+    """The events that affect the report, each once, in export order."""
+    seen = set()
+    selected = []
+    for event in events:
+        if not event.get("livemode", False):
+            continue
+        # Payflow retries webhook deliveries, so an event can appear twice.
+        event_id = event["id"]
+        if event_id in seen:
+            continue
+        seen.add(event_id)
+        if event["type"] in REVENUE_TYPES:
+            selected.append(event)
+    return selected
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 27, $0.00):
+```
+cat << 'EOF' > /app/ledger/money.py
+"""Payflow amounts and USD cents."""
+
+from decimal import Decimal, ROUND_HALF_UP
+
+CENT = Decimal("0.01")
+
+EXPONENTS = {
+    "usd": 2,
+    "eur": 2,
+    "gbp": 2,
+    "cad": 2,
+    "aud": 2,
+    "chf": 2,
+    "jpy": 0,
+    "krw": 0,
+    "kwd": 3,
+    "bhd": 3,
+    "omr": 3,
+}
+
+
+def to_major_units(amount, currency):
+    """Convert a Payflow amount (an integer in minor units) to major units."""
+    exp = EXPONENTS.get(currency.lower(), 2)
+    if exp == 0:
+        return Decimal(amount)
+    return Decimal(amount) / (Decimal(10) ** exp)
+
+
+def to_cents(usd):
+    """Round a USD amount to whole cents, rounding halves up."""
+    return usd.quantize(CENT, rounding=ROUND_HALF_UP)
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 28, $0.00):
+```
+cat << 'EOF' > /app/ledger/fx.py
+"""Daily FX rates and conversion to USD."""
+
+import bisect
+import csv
+from datetime import date
+from decimal import Decimal
+
+
+def load_rates(path):
+    """Return {currency: [(date, usd_per_unit), ...]} sorted by date, lowercase 
+codes."""
+    rates = {}
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            day = date.fromisoformat(row["date"])
+            rates.setdefault(row["currency"].lower(), []).append(
+                (day, Decimal(row["usd_per_unit"]))
+            )
+    for series in rates.values():
+        series.sort()
+    return rates
+
+
+class RateTable:
+    def __init__(self, rates):
+        self._dates = {c: [d for d, _ in series] for c, series in rates.items()}
+        self._values = {c: [v for _, v in series] for c, series in 
+rates.items()}
+
+    def usd_per_unit(self, currency, on_date):
+        """USD per major unit of `currency` on `on_date`."""
+        currency = currency.lower()
+        if currency == "usd":
+            return Decimal(1)
+        dates = self._dates[currency]
+        i = bisect.bisect_right(dates, on_date) - 1
+        if i < 0:
+            raise ValueError(f"No rate on or before {on_date} for {currency}")
+        return self._values[currency][i]
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 29, $0.00):
+```
+cat << 'EOF' > /app/ledger/report.py
+"""Aggregate revenue events into the monthly report."""
+
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from .money import to_cents, to_major_units
+
+
+def build_report(events, rate_table):
+    """Return {"YYYY-MM": {...}} with USD totals for each reporting month."""
+    months = {}
+    for event in events:
+        obj = event["data"]["object"]
+        when = _utc(event["created"])
+        totals = months.setdefault(when.strftime("%Y-%m"), _empty_totals())
+
+        def usd(amount, on_date):
+            major = to_major_units(amount, obj["currency"])
+            return to_cents(major * rate_table.usd_per_unit(obj["currency"], 
+on_date))
+
+        kind = event["type"]
+        if kind == "charge.succeeded":
+            totals["gross"] += usd(obj["amount"], when.date())
+            totals["charge_count"] += 1
+        elif kind == "charge.refunded":
+            prev = event["data"].get("previous_attributes") or {}
+            prev_refunded = prev.get("amount_refunded", 0)
+            refunded = obj["amount_refunded"] - prev_refunded
+            charge_when = _utc(obj["created"])
+            rate_date = charge_when.date()
+            totals["refunds"] += usd(refunded, rate_date)
+            totals["refund_count"] += 1
+        elif kind == "charge.dispute.funds_withdrawn":
+            totals["disputes"] += usd(obj["amount"], when.date())
+        elif kind == "charge.dispute.funds_reinstated":
+            totals["disputes"] -= usd(obj["amount"], when.date())
+
+    return {
+        month: {
+            "charge_count": t["charge_count"],
+            "disputes_usd": _fmt(t["disputes"]),
+            "gross_usd": _fmt(t["gross"]),
+            "net_usd": _fmt(t["gross"] - t["refunds"] - t["disputes"]),
+            "refund_count": t["refund_count"],
+            "refunds_usd": _fmt(t["refunds"]),
+        }
+        for month, t in sorted(months.items())
+    }
+
+
+def write_report(report, path):
+    with open(path, "w") as f:
+        json.dump(report, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+
+def _utc(timestamp):
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+
+
+def _empty_totals():
+    return {
+        "gross": Decimal(0),
+        "refunds": Decimal(0),
+        "disputes": Decimal(0),
+        "charge_count": 0,
+        "refund_count": 0,
+    }
+
+
+def _fmt(value):
+    return f"{value:.2f}"
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 30, $0.00):
+```
+cd /app && python -m ledger --events /app/data/2026-03/events.jsonl --rates 
+/app/data/2026-03/rates.csv --output /tmp/test_report.json && diff -u 
+/app/data/2026-03/expected_report.json /tmp/test_report.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 31, $0.00):
+```
+cd /app && python3 -m unittest
+```
+
+Tool:
+<returncode>
+0
+<output>
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.002s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 32, $0.00):
+```
+git status
+```
+
+Tool:
+<returncode>
+128
+<output>
+fatal: not a git repository (or any of the parent directories): .git
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 33, $0.00):
+```
+cat /app/tests/test_ledger.py
+```
+
+Tool:
+<returncode>
+0
+<output>
+"""Unit tests for the revenue pipeline. Run from /app with: python -m 
+unittest"""
+
+import json
+import tempfile
+import unittest
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+from ledger.events import load_events, revenue_events
+from ledger.fx import RateTable, load_rates
+from ledger.money import to_major_units
+from ledger.report import build_report
+
+MAR_10 = 1773144000  # 2026-03-10T12:00:00Z
+MAR_12 = 1773316800  # 2026-03-12T12:00:00Z
+
+
+def charge_event(event_id, charge_id, amount, currency="usd", created=MAR_10):
+    charge = {"id": charge_id, "object": "charge", "amount": amount, 
+"amount_refunded": 0,
+              "refunded": False, "currency": currency, "customer": "cus_1", 
+"created": created,
+              "status": "succeeded"}
+    return {"id": event_id, "object": "event", "type": "charge.succeeded", 
+"created": created,
+            "livemode": True, "data": {"object": charge}}
+
+
+def refund_event(event_id, charge_id, amount, refunded_before, refunded_after, 
+created):
+    charge = {"id": charge_id, "object": "charge", "amount": amount,
+              "amount_refunded": refunded_after, "refunded": refunded_after == 
+amount,
+              "currency": "usd", "customer": "cus_1", "created": MAR_10, 
+"status": "succeeded"}
+    return {"id": event_id, "object": "event", "type": "charge.refunded", 
+"created": created,
+            "livemode": True, "data": {"object": charge,
+                                       "previous_attributes": 
+{"amount_refunded": refunded_before}}}
+
+
+class PipelineTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write_events(self, events):
+        path = self.tmp / "events.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        return path
+
+
+class EventTests(PipelineTestCase):
+    def test_drops_redelivered_event(self):
+        event = charge_event("evt_1", "ch_1", 1999)
+        path = self.write_events([event, event])
+        self.assertEqual(len(revenue_events(load_events(path))), 1)
+
+    def test_ignores_non_revenue_events(self):
+        payout = {"id": "evt_2", "object": "event", "type": "payout.paid", 
+"created": MAR_10,
+                  "livemode": True, "data": {"object": {"id": "po_1", "amount": 
+50000,
+                                                        "currency": "usd"}}}
+        path = self.write_events([charge_event("evt_1", "ch_1", 1999), payout])
+        self.assertEqual([e["id"] for e in revenue_events(load_events(path))], 
+["evt_1"])
+
+
+class MoneyTests(unittest.TestCase):
+    def test_minor_units(self):
+        self.assertEqual(to_major_units(1999, "usd"), Decimal("19.99"))
+        self.assertEqual(to_major_units(1500, "jpy"), Decimal("1500"))
+
+
+class FxTests(PipelineTestCase):
+    def test_rate_on_published_date(self):
+        path = self.tmp / "rates.csv"
+        path.write_text("date,currency,usd_per_unit\n2026-03-09,EUR,1.0812\n2026
+-03-10,EUR,1.0820\n")
+        table = RateTable(load_rates(path))
+        self.assertEqual(table.usd_per_unit("eur", date(2026, 3, 10)), 
+Decimal("1.0820"))
+        self.assertEqual(table.usd_per_unit("usd", date(2026, 3, 14)), 
+Decimal("1"))
+
+
+class ReportTests(PipelineTestCase):
+    def test_usd_month_totals(self):
+        events = [
+            charge_event("evt_1", "ch_1", 1000),
+            charge_event("evt_2", "ch_2", 550),
+            refund_event("evt_3", "ch_2", 550, 0, 550, MAR_12),
+        ]
+        rates = self.tmp / "rates.csv"
+        rates.write_text("date,currency,usd_per_unit\n")
+        report = build_report(revenue_events(events), 
+RateTable(load_rates(rates)))
+        self.assertEqual(report, {"2026-03": {
+            "gross_usd": "15.50", "refunds_usd": "5.50", "disputes_usd": "0.00",
+            "net_usd": "10.00", "charge_count": 2, "refund_count": 1,
+        }})
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 34, $0.00):
+```
+cat << 'EOF' > /app/tests/test_ledger.py
+"""Unit tests for the revenue pipeline. Run from /app with: python -m 
+unittest"""
+
+import json
+import tempfile
+import unittest
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+from ledger.events import load_events, revenue_events
+from ledger.fx import RateTable, load_rates
+from ledger.money import to_cents, to_major_units
+from ledger.report import build_report
+
+MAR_10 = 1773144000  # 2026-03-10T12:00:00Z
+MAR_12 = 1773316800  # 2026-03-12T12:00:00Z
+APR_05 = 1775390400  # 2026-04-05T12:00:00Z
+
+
+def charge_event(event_id, charge_id, amount, currency="usd", created=MAR_10, 
+livemode=True):
+    charge = {"id": charge_id, "object": "charge", "amount": amount, 
+"amount_refunded": 0,
+              "refunded": False, "currency": currency, "customer": "cus_1", 
+"created": created,
+              "status": "succeeded"}
+    return {"id": event_id, "object": "event", "type": "charge.succeeded", 
+"created": created,
+            "livemode": livemode, "data": {"object": charge}}
+
+
+def refund_event(event_id, charge_id, amount, refunded_before, refunded_after, 
+created,
+                 charge_created=MAR_10, currency="usd", livemode=True):
+    charge = {"id": charge_id, "object": "charge", "amount": amount,
+              "amount_refunded": refunded_after, "refunded": refunded_after == 
+amount,
+              "currency": currency, "customer": "cus_1", "created": 
+charge_created, "status": "succeeded"}
+    prev = {"amount_refunded": refunded_before} if refunded_before is not None 
+else {}
+    return {"id": event_id, "object": "event", "type": "charge.refunded", 
+"created": created,
+            "livemode": livemode, "data": {"object": charge,
+                                           "previous_attributes": prev}}
+
+
+def dispute_withdrawn_event(event_id, dispute_id, charge_id, amount, 
+currency="usd", created=MAR_12, livemode=True):
+    dispute = {"id": dispute_id, "object": "dispute", "amount": amount, 
+"currency": currency,
+               "charge": charge_id, "created": created}
+    return {"id": event_id, "object": "event", "type": 
+"charge.dispute.funds_withdrawn",
+            "created": created, "livemode": livemode, "data": {"object": 
+dispute}}
+
+
+def dispute_reinstated_event(event_id, dispute_id, charge_id, amount, 
+currency="usd", created=MAR_12, livemode=True):
+    dispute = {"id": dispute_id, "object": "dispute", "amount": amount, 
+"currency": currency,
+               "charge": charge_id, "created": created}
+    return {"id": event_id, "object": "event", "type": 
+"charge.dispute.funds_reinstated",
+            "created": created, "livemode": livemode, "data": {"object": 
+dispute}}
+
+
+class PipelineTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write_events(self, events):
+        path = self.tmp / "events.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        return path
+
+
+class EventTests(PipelineTestCase):
+    def test_drops_redelivered_event(self):
+        event = charge_event("evt_1", "ch_1", 1999)
+        path = self.write_events([event, event])
+        self.assertEqual(len(revenue_events(load_events(path))), 1)
+
+    def test_deduplicates_by_event_id_not_charge_id(self):
+        # Two distinct events (e.g. multiple refunds or charges) sharing an 
+underlying charge id
+        event1 = refund_event("evt_1", "ch_1", 2000, 0, 500, MAR_10)
+        event2 = refund_event("evt_2", "ch_1", 2000, 500, 1250, MAR_12)
+        path = self.write_events([event1, event2])
+        self.assertEqual(len(revenue_events(load_events(path))), 2)
+
+    def test_ignores_non_livemode_events(self):
+        live = charge_event("evt_1", "ch_1", 1999, livemode=True)
+        test = charge_event("evt_2", "ch_2", 1999, livemode=False)
+        path = self.write_events([live, test])
+        self.assertEqual([e["id"] for e in revenue_events(load_events(path))], 
+["evt_1"])
+
+    def test_ignores_non_revenue_events(self):
+        payout = {"id": "evt_2", "object": "event", "type": "payout.paid", 
+"created": MAR_10,
+                  "livemode": True, "data": {"object": {"id": "po_1", "amount": 
+50000,
+                                                        "currency": "usd"}}}
+        dispute_created = {"id": "evt_3", "object": "event", "type": 
+"charge.dispute.created",
+                           "created": MAR_10, "livemode": True,
+                           "data": {"object": {"id": "dp_1", "amount": 5000, 
+"currency": "usd"}}}
+        path = self.write_events([charge_event("evt_1", "ch_1", 1999), payout, 
+dispute_created])
+        self.assertEqual([e["id"] for e in revenue_events(load_events(path))], 
+["evt_1"])
+
+    def test_counts_dispute_funds_reinstated(self):
+        reinstated = dispute_reinstated_event("evt_1", "dp_1", "ch_1", 1000)
+        path = self.write_events([reinstated])
+        self.assertEqual([e["id"] for e in revenue_events(load_events(path))], 
+["evt_1"])
+
+
+class MoneyTests(unittest.TestCase):
+    def test_minor_units(self):
+        self.assertEqual(to_major_units(1999, "usd"), Decimal("19.99"))
+        self.assertEqual(to_major_units(1500, "jpy"), Decimal("1500"))
+        self.assertEqual(to_major_units(12500, "kwd"), Decimal("12.500"))
+
+    def test_rounding_halves_up(self):
+        self.assertEqual(to_cents(Decimal("6.725")), Decimal("6.73"))
+        self.assertEqual(to_cents(Decimal("6.7249")), Decimal("6.72"))
+        self.assertEqual(to_cents(Decimal("6.715")), Decimal("6.72"))
+        self.assertEqual(to_cents(Decimal("6.705")), Decimal("6.71"))
+
+
+class FxTests(PipelineTestCase):
+    def test_rate_on_published_date(self):
+        path = self.tmp / "rates.csv"
+        path.write_text("date,currency,usd_per_unit\n2026-03-09,EUR,1.0812\n2026
+-03-10,EUR,1.0820\n")
+        table = RateTable(load_rates(path))
+        self.assertEqual(table.usd_per_unit("eur", date(2026, 3, 10)), 
+Decimal("1.0820"))
+        self.assertEqual(table.usd_per_unit("usd", date(2026, 3, 14)), 
+Decimal("1"))
+
+    def test_rate_fallback_to_most_recent_earlier_date(self):
+        path = self.tmp / "rates.csv"
+        path.write_text("date,currency,usd_per_unit\n2026-03-06,EUR,1.0923\n2026
+-03-09,EUR,1.1017\n")
+        table = RateTable(load_rates(path))
+        # Saturday 2026-03-07 and Sunday 2026-03-08 should use Friday 2026-03-06
+rate
+        self.assertEqual(table.usd_per_unit("eur", date(2026, 3, 7)), 
+Decimal("1.0923"))
+        self.assertEqual(table.usd_per_unit("eur", date(2026, 3, 8)), 
+Decimal("1.0923"))
+        self.assertEqual(table.usd_per_unit("eur", date(2026, 3, 9)), 
+Decimal("1.1017"))
+
+
+class ReportTests(PipelineTestCase):
+    def test_usd_month_totals(self):
+        events = [
+            charge_event("evt_1", "ch_1", 1000),
+            charge_event("evt_2", "ch_2", 550),
+            refund_event("evt_3", "ch_2", 550, 0, 550, MAR_12),
+        ]
+        rates = self.tmp / "rates.csv"
+        rates.write_text("date,currency,usd_per_unit\n")
+        report = build_report(revenue_events(events), 
+RateTable(load_rates(rates)))
+        self.assertEqual(report, {"2026-03": {
+            "gross_usd": "15.50", "refunds_usd": "5.50", "disputes_usd": "0.00",
+            "net_usd": "10.00", "charge_count": 2, "refund_count": 1,
+        }})
+
+    def test_partial_refund_calculation(self):
+        # A 20.00 USD charge partially refunded 5.00 earlier, now refunded 
+another 7.50
+        event = refund_event("evt_1", "ch_1", 2000, 500, 1250, MAR_12)
+        rates = self.tmp / "rates.csv"
+        rates.write_text("date,currency,usd_per_unit\n")
+        report = build_report(revenue_events([event]), 
+RateTable(load_rates(rates)))
+        self.assertEqual(report["2026-03"]["refunds_usd"], "7.50")
+
+    def test_refund_uses_charge_date_fx_rate(self):
+        # Charge created on 2026-03-06 (EUR rate 1.0923)
+        # Refunded on 2026-03-09 (EUR rate 1.1017)
+        # Refund amount 10.00 EUR -> should use 1.0923 => 10.92 USD
+        event = refund_event("evt_1", "ch_1", 1000, 0, 1000, created=1773057600,
+# 2026-03-09
+                             charge_created=1772798400,  # 2026-03-06
+                             currency="eur")
+        rates = self.tmp / "rates.csv"
+        rates.write_text("date,currency,usd_per_unit\n2026-03-06,EUR,1.0923\n202
+6-03-09,EUR,1.1017\n")
+        report = build_report(revenue_events([event]), 
+RateTable(load_rates(rates)))
+        self.assertEqual(report["2026-03"]["refunds_usd"], "10.92")
+
+    def test_disputes_withdrawn_and_reinstated(self):
+        w_event = dispute_withdrawn_event("evt_1", "dp_1", "ch_1", 1500, 
+created=MAR_10)
+        r_event = dispute_reinstated_event("evt_2", "dp_1", "ch_1", 1500, 
+created=MAR_12)
+        rates = self.tmp / "rates.csv"
+        rates.write_text("date,currency,usd_per_unit\n")
+        report = build_report(revenue_events([w_event, r_event]), 
+RateTable(load_rates(rates)))
+        self.assertEqual(report["2026-03"]["disputes_usd"], "0.00")
+
+    def test_dispute_net_negative(self):
+        # In a month where more funds are reinstated than withdrawn
+        r_event = dispute_reinstated_event("evt_1", "dp_1", "ch_1", 1500, 
+created=MAR_12)
+        rates = self.tmp / "rates.csv"
+        rates.write_text("date,currency,usd_per_unit\n")
+        report = build_report(revenue_events([r_event]), 
+RateTable(load_rates(rates)))
+        self.assertEqual(report["2026-03"]["disputes_usd"], "-15.00")
+        self.assertEqual(report["2026-03"]["net_usd"], "15.00")
+
+    def test_multi_month_report(self):
+        mar_charge = charge_event("evt_1", "ch_1", 1000, created=MAR_10)
+        apr_charge = charge_event("evt_2", "ch_2", 2000, created=APR_05)
+        rates = self.tmp / "rates.csv"
+        rates.write_text("date,currency,usd_per_unit\n")
+        report = build_report(revenue_events([mar_charge, apr_charge]), 
+RateTable(load_rates(rates)))
+        self.assertIn("2026-03", report)
+        self.assertIn("2026-04", report)
+        self.assertEqual(report["2026-03"]["gross_usd"], "10.00")
+        self.assertEqual(report["2026-04"]["gross_usd"], "20.00")
+
+
+if __name__ == "__main__":
+    unittest.main()
+EOF
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 35, $0.00):
+```
+cd /app && python3 -m unittest
+```
+
+Tool:
+<returncode>
+0
+<output>
+...............
+----------------------------------------------------------------------
+Ran 15 tests in 0.004s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 36, $0.00):
+```
+python -m ledger --events /app/data/2026-03/events.jsonl --rates 
+/app/data/2026-03/rates.csv --output /tmp/final_report.json && diff -u 
+/app/data/2026-03/expected_report.json /tmp/final_report.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 37, $0.00):
+```
+ls -la /tmp
+```
+
+Tool:
+<returncode>
+0
+<output>
+total 24
+drwxrwxrwt 1 root root 4096 Nov 24 05:43 .
+drwxr-xr-x 1 root root 4096 Nov 24 05:40 ..
+-rw-r--r-- 1 root root  181 Nov 24 05:41 actual_report.json
+-rw-r--r-- 1 root root  181 Nov 24 05:43 final_report.json
+-rw-r--r-- 1 root root 1682 Nov 24 05:40 mini-swe-agent-pins.txt
+-rw-r--r-- 1 root root  181 Nov 24 05:43 test_report.json
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 38, $0.00):
+```
+rm -f /tmp/actual_report.json /tmp/final_report.json /tmp/test_report.json
+```
+
+Tool:
+<returncode>
+0
+<output>
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 39, $0.00):
+```
+for f in /app/ledger/*.py; do echo "=== $f ==="; cat "$f"; done
+```
+
+Tool:
+<returncode>
+0
+<output>
+=== /app/ledger/__init__.py ===
+"""Monthly revenue report pipeline for Payflow event exports."""
+=== /app/ledger/__main__.py ===
+"""Command-line entry point.
+
+    python -m ledger --events events.jsonl --rates rates.csv --output 
+report.json
+"""
+
+import argparse
+
+from .events import load_events, revenue_events
+from .fx import RateTable, load_rates
+from .report import build_report, write_report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Build the monthly revenue 
+report.")
+    parser.add_argument("--events", required=True, help="Payflow event export 
+(JSON Lines)")
+    parser.add_argument("--rates", required=True, help="daily FX rates (CSV)")
+    parser.add_argument("--output", required=True, help="where to write the 
+report (JSON)")
+    args = parser.parse_args(argv)
+
+    events = revenue_events(load_events(args.events))
+    rate_table = RateTable(load_rates(args.rates))
+    write_report(build_report(events, rate_table), args.output)
+
+
+if __name__ == "__main__":
+    main()
+=== /app/ledger/events.py ===
+"""Read Payflow event exports and pick out the events that move revenue."""
+
+import json
+
+REVENUE_TYPES = {
+    "charge.succeeded",
+    "charge.refunded",
+    "charge.dispute.funds_withdrawn",
+    "charge.dispute.funds_reinstated",
+}
+
+
+def load_events(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def revenue_events(events):
+    """The events that affect the report, each once, in export order."""
+    seen = set()
+    selected = []
+    for event in events:
+        if not event.get("livemode", False):
+            continue
+        # Payflow retries webhook deliveries, so an event can appear twice.
+        event_id = event["id"]
+        if event_id in seen:
+            continue
+        seen.add(event_id)
+        if event["type"] in REVENUE_TYPES:
+            selected.append(event)
+    return selected
+=== /app/ledger/fx.py ===
+"""Daily FX rates and conversion to USD."""
+
+import bisect
+import csv
+from datetime import date
+from decimal import Decimal
+
+
+def load_rates(path):
+    """Return {currency: [(date, usd_per_unit), ...]} sorted by date, lowercase 
+codes."""
+    rates = {}
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            day = date.fromisoformat(row["date"])
+            rates.setdefault(row["currency"].lower(), []).append(
+                (day, Decimal(row["usd_per_unit"]))
+            )
+    for series in rates.values():
+        series.sort()
+    return rates
+
+
+class RateTable:
+    def __init__(self, rates):
+        self._dates = {c: [d for d, _ in series] for c, series in rates.items()}
+        self._values = {c: [v for _, v in series] for c, series in 
+rates.items()}
+
+    def usd_per_unit(self, currency, on_date):
+        """USD per major unit of `currency` on `on_date`."""
+        currency = currency.lower()
+        if currency == "usd":
+            return Decimal(1)
+        dates = self._dates[currency]
+        i = bisect.bisect_right(dates, on_date) - 1
+        if i < 0:
+            raise ValueError(f"No rate on or before {on_date} for {currency}")
+        return self._values[currency][i]
+=== /app/ledger/money.py ===
+"""Payflow amounts and USD cents."""
+
+from decimal import Decimal, ROUND_HALF_UP
+
+CENT = Decimal("0.01")
+
+EXPONENTS = {
+    "usd": 2,
+    "eur": 2,
+    "gbp": 2,
+    "cad": 2,
+    "aud": 2,
+    "chf": 2,
+    "jpy": 0,
+    "krw": 0,
+    "kwd": 3,
+    "bhd": 3,
+    "omr": 3,
+}
+
+
+def to_major_units(amount, currency):
+    """Convert a Payflow amount (an integer in minor units) to major units."""
+    exp = EXPONENTS.get(currency.lower(), 2)
+    if exp == 0:
+        return Decimal(amount)
+    return Decimal(amount) / (Decimal(10) ** exp)
+
+
+def to_cents(usd):
+    """Round a USD amount to whole cents, rounding halves up."""
+    return usd.quantize(CENT, rounding=ROUND_HALF_UP)
+=== /app/ledger/report.py ===
+"""Aggregate revenue events into the monthly report."""
+
+import json
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from .money import to_cents, to_major_units
+
+
+def build_report(events, rate_table):
+    """Return {"YYYY-MM": {...}} with USD totals for each reporting month."""
+    months = {}
+    for event in events:
+        obj = event["data"]["object"]
+        when = _utc(event["created"])
+        totals = months.setdefault(when.strftime("%Y-%m"), _empty_totals())
+
+        def usd(amount, on_date):
+            major = to_major_units(amount, obj["currency"])
+            return to_cents(major * rate_table.usd_per_unit(obj["currency"], 
+on_date))
+
+        kind = event["type"]
+        if kind == "charge.succeeded":
+            totals["gross"] += usd(obj["amount"], when.date())
+            totals["charge_count"] += 1
+        elif kind == "charge.refunded":
+            prev = event["data"].get("previous_attributes") or {}
+            prev_refunded = prev.get("amount_refunded", 0)
+            refunded = obj["amount_refunded"] - prev_refunded
+            charge_when = _utc(obj["created"])
+            rate_date = charge_when.date()
+            totals["refunds"] += usd(refunded, rate_date)
+            totals["refund_count"] += 1
+        elif kind == "charge.dispute.funds_withdrawn":
+            totals["disputes"] += usd(obj["amount"], when.date())
+        elif kind == "charge.dispute.funds_reinstated":
+            totals["disputes"] -= usd(obj["amount"], when.date())
+
+    return {
+        month: {
+            "charge_count": t["charge_count"],
+            "disputes_usd": _fmt(t["disputes"]),
+            "gross_usd": _fmt(t["gross"]),
+            "net_usd": _fmt(t["gross"] - t["refunds"] - t["disputes"]),
+            "refund_count": t["refund_count"],
+            "refunds_usd": _fmt(t["refunds"]),
+        }
+        for month, t in sorted(months.items())
+    }
+
+
+def write_report(report, path):
+    with open(path, "w") as f:
+        json.dump(report, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+
+def _utc(timestamp):
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+
+
+def _empty_totals():
+    return {
+        "gross": Decimal(0),
+        "refunds": Decimal(0),
+        "disputes": Decimal(0),
+        "charge_count": 0,
+        "refund_count": 0,
+    }
+
+
+def _fmt(value):
+    return f"{value:.2f}"
+
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 40, $0.00):
+```
+python -m unittest
+```
+
+Tool:
+<returncode>
+0
+<output>
+...............
+----------------------------------------------------------------------
+Ran 15 tests in 0.005s
+
+OK
+
+────────────────────────────────────────────────────────────────────────────────
+
+User:
+Tool call error:
+
+<error>
+No tool calls found in the response. Every response MUST include at least one 
+tool call.
+</error>
+
+Here is general guidance on how to submit correct toolcalls:
+
+Every response needs to use the 'bash' tool at least once to execute commands.
+
+Call the bash tool with your command as the argument:
+- Tool: bash
+- Arguments: {"command": "your_command_here"}
+
+If you want to end the task, please issue the following command: `echo 
+COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
+without any other command.
+────────────────────────────────────────────────────────────────────────────────
+
+mini-swe-agent (step 42, $0.00):
+```
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT
+```
+
+Tool:
+<returncode>
+-1
+<output>
+
+<exception_info>
+action was not executed
+
+Exit:
+
+Saved trajectory to '/logs/agent/mini-swe-agent.trajectory.json'
